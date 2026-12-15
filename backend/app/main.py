@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.api.v1.auth import router as auth_router
+from backend.app.api.v1.projects import router as projects_router
 from backend.app.core.config import get_settings
 
 
@@ -33,6 +34,7 @@ def create_app() -> FastAPI:
         return {"status": "ok", "env": settings.app_env}
 
     application.include_router(auth_router, prefix="/api/v1")
+    application.include_router(projects_router, prefix="/api/v1")
     return application
 
 
