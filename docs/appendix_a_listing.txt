@@ -1,0 +1,2349 @@
+ПРИЛОЖЕНИЕ А
+ЛИСТИНГ КЛЮЧЕВЫХ ФАЙЛОВ ПРОГРАММНОГО СРЕДСТВА
+(в Word оформить шрифтом Consolas/Courier New 9-10 pt, интервал 1.0, разбить по страницам)
+
+==============================================================================
+ФАЙЛ: backend/app/main.py
+==============================================================================
+"""Точка входа FastAPI-приложения системы автоматического рефакторинга."""
+
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from backend.app.api.v1.analysis import router as analysis_router
+from backend.app.api.v1.auth import router as auth_router
+from backend.app.api.v1.projects import router as projects_router
+from backend.app.api.v1.reports import router as reports_router
+from backend.app.core.config import get_settings
+
+
+def create_app() -> FastAPI:
+    """Фабрика FastAPI-приложения для удобного запуска и тестирования."""
+    settings = get_settings()
+    application = FastAPI(
+        title=settings.app_name,
+        version="0.1.0",
+        docs_url="/docs",
+        redoc_url="/redoc",
+    )
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @application.get("/health", tags=["system"])
+    def healthcheck() -> dict:
+        """Эндпоинт проверки жизнеспособности сервиса (используется Docker/CI)."""
+        return {"status": "ok", "env": settings.app_env}
+
+    application.include_router(auth_router, prefix="/api/v1")
+    application.include_router(projects_router, prefix="/api/v1")
+    application.include_router(analysis_router, prefix="/api/v1")
+    application.include_router(reports_router, prefix="/api/v1")
+    return application
+
+
+app = create_app()
+
+==============================================================================
+ФАЙЛ: backend/app/core/security.py
+==============================================================================
+"""Модуль криптографической безопасности: хеширование паролей и JWT.
+
+Использует Argon2id (argon2-cffi) для стойкого хеширования паролей и
+PyJWT для создания и проверки токенов доступа, а также простой ограничитель
+частоты запросов (rate limiter) на вход в систему.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from datetime import UTC, datetime, timedelta
+from time import monotonic
+
+import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+
+from backend.app.core.config import get_settings
+
+# Параметры Argon2id по умолчанию соответствуют рекомендациям OWASP
+_password_hasher = PasswordHasher()
+
+
+def hash_password(password: str) -> str:
+    """Вычисляет криптографический хеш пароля с уникальной солью."""
+    return _password_hasher.hash(password)
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    """Проверяет соответствие пароля сохранённому хешу Argon2."""
+    try:
+        return _password_hasher.verify(password_hash, plain_password)
+    except VerifyMismatchError:
+        return False
+
+
+def create_access_token(subject: str, expires_minutes: int | None = None) -> str:
+    """Генерирует подписанный JWT-токен доступа для пользователя."""
+    settings = get_settings()
+    expire_delta = timedelta(
+        minutes=expires_minutes or settings.jwt_access_token_expire_minutes
+    )
+    now = datetime.now(UTC)
+    payload = {
+        "sub": subject,
+        "iat": now,
+        "exp": now + expire_delta,
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
+def decode_access_token(token: str) -> dict:
+    """Проверяет подпись и срок действия JWT, возвращая полезную нагрузку."""
+    settings = get_settings()
+    return jwt.decode(
+        token,
+        settings.jwt_secret_key,
+        algorithms=[settings.jwt_algorithm],
+    )
+
+
+class InMemoryRateLimiter:
+    """Ограничитель частоты запросов по ключу (IP или email) в скользящем окне."""
+
+    def __init__(self) -> None:
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check_and_record(self, key: str, max_attempts: int, window_seconds: int) -> bool:
+        """Возвращает True, если лимит не превышен, и фиксирует текущую попытку."""
+        now = monotonic()
+        bucket = self._hits[key]
+
+        # Удаляем устаревшие отметки времени за пределами окна
+        while bucket and now - bucket[0] > window_seconds:
+            bucket.popleft()
+
+        if len(bucket) >= max_attempts:
+            return False
+
+        bucket.append(now)
+        return True
+
+    def reset(self) -> None:
+        """Очищает историю попыток (используется в модульных тестах)."""
+        self._hits.clear()
+
+
+login_rate_limiter = InMemoryRateLimiter()
+
+==============================================================================
+ФАЙЛ: backend/app/db/models.py
+==============================================================================
+"""ORM-модели реляционной базы данных системы рефакторинга.
+
+Соответствуют ER-диаграмме и таблице 5 раздела 3 пояснительной записки:
+users, projects, analysis_runs, code_findings, refactoring_patches,
+verification_logs.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from backend.app.db.base import Base
+
+# В PostgreSQL используется JSONB, а в SQLite (для unit-тестов) — стандартный JSON
+JSONType = JSON().with_variant(JSONB, "postgresql")
+
+
+def _utcnow() -> datetime:
+    """Возвращает текущее время в UTC."""
+    return datetime.now(UTC)
+
+
+def _new_uuid() -> str:
+    """Генерирует строковый UUIDv4 для первичных ключей."""
+    return str(uuid.uuid4())
+
+
+class User(Base):
+    """Учётная запись пользователя системы."""
+
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    projects: Mapped[list[Project]] = relationship(
+        back_populates="owner", cascade="all, delete-orphan"
+    )
+
+
+class Project(Base):
+    """Загруженный пользователем legacy-проект на Python."""
+
+    __tablename__ = "projects"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(16), nullable=False)  # zip | git
+    source_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    owner: Mapped[User] = relationship(back_populates="projects")
+    analysis_runs: Mapped[list[AnalysisRun]] = relationship(
+        back_populates="project", cascade="all, delete-orphan"
+    )
+
+
+class AnalysisRun(Base):
+    """Запуск статического и ML-анализа для конкретного проекта."""
+
+    __tablename__ = "analysis_runs"
+    __table_args__ = (Index("ix_analysis_runs_project_started", "project_id", "started_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    metrics_before: Mapped[dict | None] = mapped_column(JSONType, nullable=True)
+    metrics_after: Mapped[dict | None] = mapped_column(JSONType, nullable=True)
+    model_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    project: Mapped[Project] = relationship(back_populates="analysis_runs")
+    findings: Mapped[list[CodeFinding]] = relationship(
+        back_populates="run", cascade="all, delete-orphan"
+    )
+
+
+class CodeFinding(Base):
+    """Выявленный запах кода с вектором метрик и ML-оценкой приоритета."""
+
+    __tablename__ = "code_findings"
+    __table_args__ = (
+        Index("ix_code_findings_run_score", "run_id", "ml_score"),
+        Index("ix_code_findings_smell_type", "smell_type"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    run_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("analysis_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    file_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    symbol_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    start_line: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_line: Mapped[int] = mapped_column(Integer, nullable=False)
+    smell_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    feature_vector: Mapped[dict] = mapped_column(JSONType, nullable=False)
+    ml_score: Mapped[float] = mapped_column(Float, nullable=False)
+    priority: Mapped[str] = mapped_column(String(16), nullable=False)  # high | medium | low
+
+    run: Mapped[AnalysisRun] = relationship(back_populates="findings")
+    patch: Mapped[RefactoringPatch | None] = relationship(
+        back_populates="finding", uselist=False, cascade="all, delete-orphan"
+    )
+
+
+class RefactoringPatch(Base):
+    """Предложение по автоматическому рефакторингу в формате unified diff."""
+
+    __tablename__ = "refactoring_patches"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    finding_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("code_findings.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+    )
+    refactoring_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    unified_diff: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), default="pending", nullable=False
+    )  # pending | applied | rejected | rolled_back
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+    finding: Mapped[CodeFinding] = relationship(back_populates="patch")
+    verification_logs: Mapped[list[VerificationLog]] = relationship(
+        back_populates="patch", cascade="all, delete-orphan"
+    )
+
+
+class VerificationLog(Base):
+    """Журнал изолированного запуска тестов в Docker-песочнице."""
+
+    __tablename__ = "verification_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    patch_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("refactoring_patches.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    sandbox_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    exit_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    output_log: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    patch: Mapped[RefactoringPatch] = relationship(back_populates="verification_logs")
+
+==============================================================================
+ФАЙЛ: backend/app/services/upload.py
+==============================================================================
+"""Сервис безопасной загрузки, распаковки и хранения legacy-проектов.
+
+Реализует меры защиты из модели угроз (таблица 7):
+- лимит размера входного ZIP-архива, общего распакованного объёма, числа файлов
+  и коэффициента сжатия (защита от zip-bomb);
+- проверка канонического пути каждого элемента (защита от path traversal);
+- запрет символических ссылок внутри архива;
+- валидация Git URL (только https://, запрет локальных адресов / SSRF).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import shutil
+import stat
+import subprocess
+import tempfile
+import uuid
+import zipfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+from fastapi import HTTPException, UploadFile, status
+
+from backend.app.core.config import get_settings
+
+# Жёсткие лимиты безопасности при распаковке архивов
+MAX_EXTRACTED_BYTES = 50 * 1024 * 1024  # 50 МБ
+MAX_ARCHIVE_FILES = 500
+MAX_COMPRESSION_RATIO = 100.0
+ALLOWED_ZIP_CONTENT_TYPES = {
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/octet-stream",
+    "multipart/form-data",
+}
+
+
+def _is_safe_public_https_url(repo_url: str) -> bool:
+    """Проверяет, что URL использует HTTPS и не указывает на локальный/приватный хост."""
+    parsed = urlparse(repo_url.strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+
+    host = parsed.hostname.lower()
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        return False
+
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False
+    except ValueError:
+        # Обычное доменное имя — допустимо
+        pass
+
+    return True
+
+
+def _validate_and_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    """Проверяет ZIP-архив на безопасность и извлекает файлы в dest_dir."""
+    if not zipfile.is_zipfile(zip_path):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Загруженный файл не является корректным ZIP-архивом.",
+        )
+
+    dest_resolved = dest_dir.resolve()
+    total_extracted = 0
+    file_count = 0
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ARCHIVE_FILES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Слишком много файлов в архиве (лимит: {MAX_ARCHIVE_FILES}).",
+                )
+
+            for info in infos:
+                # Блокируем символические ссылки внутри архива (Unix mode)
+                unix_mode = info.external_attr >> 16
+                if stat.S_ISLNK(unix_mode):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Символические ссылки в архиве запрещены.",
+                    )
+
+                # Проверка path traversal: запрещаем абсолютные пути и выход за dest_dir
+                raw_name = info.filename.replace("\\", "/")
+                if raw_name.startswith("/") or ":" in raw_name.split("/")[0]:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Обнаружен недопустимый путь в архиве (path traversal).",
+                    )
+
+                target_path = (dest_dir / raw_name).resolve()
+                if not target_path.is_relative_to(dest_resolved):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Обнаружен выход за пределы каталога проекта (path traversal).",
+                    )
+
+                if info.is_dir():
+                    target_path.mkdir(parents=True, exist_ok=True)
+                    continue
+
+                # Проверка zip-bomb по общему объёму и коэффициенту сжатия
+                file_count += 1
+                total_extracted += info.file_size
+                if total_extracted > MAX_EXTRACTED_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Превышен допустимый объём распакованного архива (zip-bomb).",
+                    )
+
+                if info.compress_size > 0:
+                    ratio = info.file_size / info.compress_size
+                    if ratio > MAX_COMPRESSION_RATIO and info.file_size > 1024 * 1024:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Подозрительно высокая степень сжатия архива (zip-bomb).",
+                        )
+
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=64 * 1024)
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Повреждённый ZIP-архив.",
+        ) from exc
+
+
+def _ensure_contains_python_files(project_dir: Path) -> None:
+    """Проверяет, что в проекте присутствует хотя бы один файл .py."""
+    if not any(project_dir.rglob("*.py")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="В загруженном проекте не найдено ни одного файла с расширением .py.",
+        )
+
+
+def save_uploaded_zip(upload: UploadFile, storage_root: Path | None = None) -> tuple[str, Path]:
+    """Валидирует и безопасно распаковывает загруженный ZIP-архив проекта."""
+    settings = get_settings()
+    max_bytes = settings.max_upload_size_mb * 1024 * 1024
+    root = (storage_root or settings.storage_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+
+    filename = (upload.filename or "").lower()
+    if not filename.endswith(".zip"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Допускается загрузка только архивов с расширением .zip.",
+        )
+
+    if upload.content_type and upload.content_type not in ALLOWED_ZIP_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Недопустимый MIME-тип файла: {upload.content_type}.",
+        )
+
+    project_id = str(uuid.uuid4())
+    project_dir = root / project_id
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    tmp_zip: Path | None = None
+    try:
+        # Потоковое чтение с жёстким контролем максимального размера
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp:
+            tmp_zip = Path(tmp.name)
+            written = 0
+            while chunk := upload.file.read(64 * 1024):
+                written += len(chunk)
+                if written > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"Размер архива превышает лимит {settings.max_upload_size_mb} МБ.",
+                    )
+                tmp.write(chunk)
+
+        _validate_and_extract_zip(tmp_zip, project_dir)
+        _ensure_contains_python_files(project_dir)
+        return project_id, project_dir
+    except Exception:
+        shutil.rmtree(project_dir, ignore_errors=True)
+        raise
+    finally:
+        if tmp_zip is not None and tmp_zip.exists():
+            tmp_zip.unlink(missing_ok=True)
+
+
+def clone_public_git_repo(repo_url: str, storage_root: Path | None = None) -> tuple[str, Path]:
+    """Безопасно клонирует публичный HTTPS Git-репозиторий с глубиной 1."""
+    if not _is_safe_public_https_url(repo_url):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Разрешены только публичные HTTPS-ссылки на Git-репозитории.",
+        )
+
+    settings = get_settings()
+    root = (storage_root or settings.storage_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+
+    project_id = str(uuid.uuid4())
+    project_dir = root / project_id
+
+    try:
+        result = subprocess.run(
+            ["git", "clone", "--depth", "1", "--no-local", repo_url.strip(), str(project_dir)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Не удалось клонировать репозиторий. Проверьте URL и публичный доступ.",
+            )
+
+        # Удаляем служебный каталог .git для экономии места и безопасности
+        shutil.rmtree(project_dir / ".git", ignore_errors=True)
+        _ensure_contains_python_files(project_dir)
+        return project_id, project_dir
+    except subprocess.TimeoutExpired as exc:
+        shutil.rmtree(project_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Превышено время ожидания при клонировании репозитория.",
+        ) from exc
+    except Exception:
+        shutil.rmtree(project_dir, ignore_errors=True)
+        raise
+
+==============================================================================
+ФАЙЛ: backend/app/services/analyzer.py
+==============================================================================
+"""Модуль статического анализа Python-проектов (AST + Radon).
+
+Выполняет разбор исходного кода и расчёт метрик строго без импорта и исполнения
+анализируемого кода (требования FR-03, FR-04, NFR-02). Обнаруживает 6 видов
+запахов кода и формирует вектор из 11 числовых признаков для ML-инференса.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from radon.complexity import cc_visit
+from radon.metrics import mi_visit
+
+# Пороговые значения правил первичного выявления запахов кода
+LONG_METHOD_LOC_THRESHOLD = 40
+LONG_METHOD_CC_THRESHOLD = 10
+GOD_CLASS_METHODS_THRESHOLD = 10
+GOD_CLASS_LOC_THRESHOLD = 150
+LONG_PARAM_LIST_THRESHOLD = 6
+DEEP_NESTING_THRESHOLD = 4
+DUPLICATE_MIN_LOC = 6
+
+EXCLUDED_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache"}
+
+
+@dataclass
+class FindingCandidate:
+    """Обнаруженный запах кода с координатами и вектором признаков для ML."""
+
+    file_path: str
+    symbol_name: str
+    start_line: int
+    end_line: int
+    smell_type: str
+    description: str
+    feature_vector: dict[str, float]
+
+
+@dataclass
+class ProjectAnalysisReport:
+    """Сводный результат статического анализа всего проекта."""
+
+    metrics_summary: dict[str, Any]
+    findings: list[FindingCandidate] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Преобразует отчёт в сериализуемый словарь."""
+        return {
+            "metrics_summary": self.metrics_summary,
+            "findings": [asdict(f) for f in self.findings],
+            "warnings": self.warnings,
+        }
+
+
+def _compute_max_nesting(node: ast.AST, depth: int = 0) -> int:
+    """Рекурсивно вычисляет максимальную глубину вложенности управляющих блоков."""
+    nesting_types = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith)
+    max_depth = depth
+    for child in ast.iter_child_nodes(node):
+        next_depth = depth + 1 if isinstance(child, nesting_types) else depth
+        max_depth = max(max_depth, _compute_max_nesting(child, next_depth))
+    return max_depth
+
+
+def _count_function_internals(func_node: ast.AST) -> tuple[int, int, int, int]:
+    """Подсчитывает число return, ветвлений, локальных переменных и вызовов."""
+    num_returns = 0
+    num_branches = 0
+    num_calls = 0
+    local_vars: set[str] = set()
+
+    for node in ast.walk(func_node):
+        if isinstance(node, ast.Return):
+            num_returns += 1
+        elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler)):
+            num_branches += 1
+        elif isinstance(node, ast.Call):
+            num_calls += 1
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            local_vars.add(node.id)
+
+    return num_returns, num_branches, len(local_vars), num_calls
+
+
+def _compute_comment_ratio(source: str) -> float:
+    """Вычисляет долю строк с комментариями среди непустых строк файла."""
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    if not lines:
+        return 0.0
+    comments = sum(1 for line in lines if line.startswith("#"))
+    return round(comments / len(lines), 4)
+
+
+def _count_effective_params(func_node: ast.FunctionDef | ast.AsyncFunctionDef, is_method: bool) -> int:
+    """Считает параметры функции, исключая self/cls для методов класса."""
+    args = func_node.args
+    all_args = list(args.posonlyargs) + list(args.args)
+    if is_method and all_args and all_args[0].arg in {"self", "cls"}:
+        all_args = all_args[1:]
+    return (
+        len(all_args)
+        + len(args.kwonlyargs)
+        + (1 if args.vararg else 0)
+        + (1 if args.kwarg else 0)
+    )
+
+
+def _find_unused_imports(tree: ast.Module) -> list[tuple[str, int]]:
+    """Находит импортированные имена, которые не используются в теле модуля."""
+    imported: list[tuple[str, int]] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound_name = alias.asname or alias.name.split(".")[0]
+                imported.append((bound_name, node.lineno))
+        elif isinstance(node, ast.ImportFrom):
+            # Игнорируем __future__ и wildcard-импорты
+            if node.module == "__future__":
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound_name = alias.asname or alias.name
+                imported.append((bound_name, node.lineno))
+
+    # Собираем все используемые имена (ast.Name в контексте Load и аннотации)
+    used_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            used_names.add(node.id)
+
+    return [(name, lineno) for name, lineno in imported if name not in used_names]
+
+
+def _find_unreachable_lines(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[int]:
+    """Находит номера строк недостижимого кода после return/raise/break/continue."""
+    unreachable: list[int] = []
+    for node in ast.walk(func_node):
+        body = getattr(node, "body", None)
+        if not isinstance(body, list):
+            continue
+        for idx, stmt in enumerate(body[:-1]):
+            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                next_stmt = body[idx + 1]
+                unreachable.append(getattr(next_stmt, "lineno", stmt.lineno))
+                break
+    return unreachable
+
+
+def _normalize_function_body_hash(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Вычисляет структурный SHA-256 хеш тела функции без учёта имени, строк и docstring."""
+    stmts = list(func_node.body)
+    if (
+        stmts
+        and isinstance(stmts[0], ast.Expr)
+        and isinstance(stmts[0].value, ast.Constant)
+        and isinstance(stmts[0].value.value, str)
+    ):
+        stmts = stmts[1:]
+    body_dump = "".join(ast.dump(stmt, include_attributes=False) for stmt in stmts)
+    return hashlib.sha256(body_dump.encode("utf-8")).hexdigest()
+
+
+class StaticAnalyzerService:
+    """Сервис статического анализа Python-проектов и выявления 6 видов запахов кода."""
+
+    def analyze_source(self, source: str, file_path: str) -> tuple[dict[str, Any], list[FindingCandidate]]:
+        """Анализирует один Python-файл и возвращает его метрики и список находок."""
+        tree = ast.parse(source)
+        lines = source.splitlines()
+        file_loc = len(lines)
+        comment_ratio = _compute_comment_ratio(source)
+
+        try:
+            cc_blocks = cc_visit(source)
+            mi_score = round(float(mi_visit(source, multi=True)), 2)
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError):
+            cc_blocks = []
+            mi_score = 100.0
+
+        cc_map = {(b.name, b.lineno): int(b.complexity) for b in cc_blocks}
+        findings: list[FindingCandidate] = []
+
+        # 1. Запах dead_code: неиспользуемые импорты на уровне модуля
+        for imp_name, imp_line in _find_unused_imports(tree):
+            findings.append(
+                FindingCandidate(
+                    file_path=file_path,
+                    symbol_name=imp_name,
+                    start_line=imp_line,
+                    end_line=imp_line,
+                    smell_type="dead_code",
+                    description=f"Неиспользуемый импорт '{imp_name}'.",
+                    feature_vector={
+                        "loc": 1.0,
+                        "cyclomatic_complexity": 1.0,
+                        "max_nesting_depth": 0.0,
+                        "num_params": 0.0,
+                        "num_returns": 0.0,
+                        "num_branches": 0.0,
+                        "num_local_vars": 0.0,
+                        "num_calls": 0.0,
+                        "has_docstring": 0.0,
+                        "maintainability_index": mi_score,
+                        "comment_ratio": comment_ratio,
+                    },
+                )
+            )
+
+        # Сопоставляем методы с классами, чтобы корректно учитывать self/cls
+        method_nodes: set[int] = set()
+        class_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+        for cls in class_nodes:
+            methods = [
+                n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
+            for m in methods:
+                method_nodes.add(id(m))
+
+            cls_start = getattr(cls, "lineno", 1)
+            cls_end = getattr(cls, "end_lineno", cls_start) or cls_start
+            cls_loc = max(1, cls_end - cls_start + 1)
+
+            # 2. Запах god_class: слишком большой класс по числу методов или строк
+            if len(methods) >= GOD_CLASS_METHODS_THRESHOLD or cls_loc >= GOD_CLASS_LOC_THRESHOLD:
+                findings.append(
+                    FindingCandidate(
+                        file_path=file_path,
+                        symbol_name=cls.name,
+                        start_line=cls_start,
+                        end_line=cls_end,
+                        smell_type="god_class",
+                        description=(
+                            f"Большой класс '{cls.name}': {len(methods)} методов, {cls_loc} строк."
+                        ),
+                        feature_vector={
+                            "loc": float(cls_loc),
+                            "cyclomatic_complexity": float(max(1, len(methods))),
+                            "max_nesting_depth": float(_compute_max_nesting(cls, 0)),
+                            "num_params": 0.0,
+                            "num_returns": 0.0,
+                            "num_branches": float(len(methods)),
+                            "num_local_vars": float(len(cls.body)),
+                            "num_calls": 0.0,
+                            "has_docstring": 1.0 if ast.get_docstring(cls) else 0.0,
+                            "maintainability_index": mi_score,
+                            "comment_ratio": comment_ratio,
+                        },
+                    )
+                )
+
+        # Анализируем все функции и методы файла
+        func_nodes = [
+            n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        func_ccs: list[int] = []
+        dup_candidates: list[tuple[str, str, int, int, dict[str, float]]] = []
+
+        for fn in func_nodes:
+            start_line = getattr(fn, "lineno", 1)
+            end_line = getattr(fn, "end_lineno", start_line) or start_line
+            loc = max(1, end_line - start_line + 1)
+            cc_val = cc_map.get((fn.name, start_line), 1)
+            func_ccs.append(cc_val)
+
+            max_nesting = _compute_max_nesting(fn, 0)
+            num_params = _count_effective_params(fn, is_method=id(fn) in method_nodes)
+            num_returns, num_branches, num_local_vars, num_calls = _count_function_internals(fn)
+            has_docstring = 1.0 if ast.get_docstring(fn) else 0.0
+
+            features = {
+                "loc": float(loc),
+                "cyclomatic_complexity": float(cc_val),
+                "max_nesting_depth": float(max_nesting),
+                "num_params": float(num_params),
+                "num_returns": float(num_returns),
+                "num_branches": float(num_branches),
+                "num_local_vars": float(num_local_vars),
+                "num_calls": float(num_calls),
+                "has_docstring": has_docstring,
+                "maintainability_index": mi_score,
+                "comment_ratio": comment_ratio,
+            }
+
+            # 3. Запах long_method
+            if loc >= LONG_METHOD_LOC_THRESHOLD or cc_val >= LONG_METHOD_CC_THRESHOLD:
+                findings.append(
+                    FindingCandidate(
+                        file_path=file_path,
+                        symbol_name=fn.name,
+                        start_line=start_line,
+                        end_line=end_line,
+                        smell_type="long_method",
+                        description=(
+                            f"Длинный/сложный метод '{fn.name}' (LOC={loc}, CC={cc_val})."
+                        ),
+                        feature_vector=features,
+                    )
+                )
+
+            # 4. Запах long_parameter_list
+            if num_params >= LONG_PARAM_LIST_THRESHOLD:
+                findings.append(
+                    FindingCandidate(
+                        file_path=file_path,
+                        symbol_name=fn.name,
+                        start_line=start_line,
+                        end_line=end_line,
+                        smell_type="long_parameter_list",
+                        description=(
+                            f"Слишком длинный список параметров у '{fn.name}' ({num_params})."
+                        ),
+                        feature_vector=features,
+                    )
+                )
+
+            # 5. Запах deep_nesting
+            if max_nesting >= DEEP_NESTING_THRESHOLD:
+                findings.append(
+                    FindingCandidate(
+                        file_path=file_path,
+                        symbol_name=fn.name,
+                        start_line=start_line,
+                        end_line=end_line,
+                        smell_type="deep_nesting",
+                        description=(
+                            f"Глубокая вложенность в '{fn.name}' (глубина={max_nesting})."
+                        ),
+                        feature_vector=features,
+                    )
+                )
+
+            # Запах dead_code: недостижимые операторы после return/raise
+            for unreach_line in _find_unreachable_lines(fn):
+                findings.append(
+                    FindingCandidate(
+                        file_path=file_path,
+                        symbol_name=fn.name,
+                        start_line=unreach_line,
+                        end_line=end_line,
+                        smell_type="dead_code",
+                        description=(
+                            f"Недостижимый код в функции '{fn.name}' начиная со строки {unreach_line}."
+                        ),
+                        feature_vector=features,
+                    )
+                )
+
+            # Кандидат для межфайлового поиска дубликатов
+            if loc >= DUPLICATE_MIN_LOC:
+                body_hash = _normalize_function_body_hash(fn)
+                dup_candidates.append((body_hash, fn.name, start_line, end_line, features))
+
+        file_metrics = {
+            "loc": file_loc,
+            "functions": len(func_nodes),
+            "classes": len(class_nodes),
+            "maintainability_index": mi_score,
+            "func_ccs": func_ccs,
+            "dup_candidates": dup_candidates,
+        }
+        return file_metrics, findings
+
+    def analyze_project(self, project_dir: Path) -> ProjectAnalysisReport:
+        """Выполняет статический анализ всех .py файлов в каталоге проекта."""
+        py_files = [
+            p
+            for p in sorted(project_dir.rglob("*.py"))
+            if not any(part in EXCLUDED_DIRS for part in p.parts)
+        ]
+
+        all_findings: list[FindingCandidate] = []
+        warnings: list[str] = []
+        total_loc = 0
+        total_functions = 0
+        total_classes = 0
+        analyzed_files = 0
+        all_ccs: list[int] = []
+        all_mis: list[float] = []
+
+        # Группируем функции по структурному хешу для выявления duplicate_code по всему проекту
+        hash_index: dict[str, list[tuple[str, str, int, int, dict[str, float]]]] = defaultdict(list)
+
+        for py_file in py_files:
+            rel_path = str(py_file.relative_to(project_dir)).replace("\\", "/")
+            try:
+                source = py_file.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError) as exc:
+                warnings.append(f"{rel_path}: не удалось прочитать файл ({exc}).")
+                continue
+
+            try:
+                file_metrics, file_findings = self.analyze_source(source, file_path=rel_path)
+            except SyntaxError as exc:
+                warnings.append(f"{rel_path}: синтаксическая ошибка (строка {exc.lineno}).")
+                continue
+
+            analyzed_files += 1
+            total_loc += file_metrics["loc"]
+            total_functions += file_metrics["functions"]
+            total_classes += file_metrics["classes"]
+            all_ccs.extend(file_metrics["func_ccs"])
+            all_mis.append(file_metrics["maintainability_index"])
+            all_findings.extend(file_findings)
+
+            for body_hash, sym, s_line, e_line, fvec in file_metrics["dup_candidates"]:
+                hash_index[body_hash].append((rel_path, sym, s_line, e_line, fvec))
+
+        # 6. Запах duplicate_code: функции с идентичной структурой AST-тела
+        for occurrences in hash_index.values():
+            if len(occurrences) < 2:
+                continue
+            ref_file, ref_sym, ref_line, _, _ = occurrences[0]
+            for rel_path, sym, s_line, e_line, fvec in occurrences[1:]:
+                all_findings.append(
+                    FindingCandidate(
+                        file_path=rel_path,
+                        symbol_name=sym,
+                        start_line=s_line,
+                        end_line=e_line,
+                        smell_type="duplicate_code",
+                        description=(
+                            f"Дублирование тела функции '{sym}' "
+                            f"(совпадает с {ref_file}:{ref_sym} на строке {ref_line})."
+                        ),
+                        feature_vector=fvec,
+                    )
+                )
+
+        findings_by_smell: dict[str, int] = defaultdict(int)
+        for item in all_findings:
+            findings_by_smell[item.smell_type] += 1
+
+        summary = {
+            "total_files": len(py_files),
+            "analyzed_files": analyzed_files,
+            "skipped_files": len(py_files) - analyzed_files,
+            "total_functions": total_functions,
+            "total_classes": total_classes,
+            "total_loc": total_loc,
+            "avg_cyclomatic_complexity": round(sum(all_ccs) / len(all_ccs), 2) if all_ccs else 0.0,
+            "avg_maintainability_index": round(sum(all_mis) / len(all_mis), 2) if all_mis else 100.0,
+            "total_findings": len(all_findings),
+            "findings_by_smell": dict(findings_by_smell),
+        }
+        return ProjectAnalysisReport(
+            metrics_summary=summary,
+            findings=all_findings,
+            warnings=warnings,
+        )
+
+==============================================================================
+ФАЙЛ: backend/app/services/refactoring.py
+==============================================================================
+"""Движок автоматического рефакторинга Python-кода на основе LibCST.
+
+Реализует 4 синтаксически точных преобразования с сохранением комментариев
+и форматирования исходного кода (требование FR-06):
+1) remove_dead_code — удаление неиспользуемых импортов и недостижимого кода;
+2) guard_clauses — замена вложенных условий граничными операторами;
+3) rename_pep8 — приведение локальных идентификаторов к стилю snake_case (PEP 8);
+4) extract_method — выделение безопасного фрагмента длинной функции в вспомогательную.
+"""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import re
+from dataclasses import dataclass
+
+import libcst as cst
+
+_CAMEL_RE_1 = re.compile(r"(.)([A-Z][a-z]+)")
+_CAMEL_RE_2 = re.compile(r"([a-z0-9])([A-Z])")
+
+
+@dataclass
+class PatchProposal:
+    """Сформированное предложение по рефакторингу файла."""
+
+    refactoring_type: str
+    original_source: str
+    refactored_source: str
+    unified_diff: str
+
+
+def to_snake_case(name: str) -> str:
+    """Преобразует идентификатор из camelCase в snake_case по PEP 8."""
+    step1 = _CAMEL_RE_1.sub(r"\1_\2", name)
+    return _CAMEL_RE_2.sub(r"\1_\2", step1).lower()
+
+
+def build_unified_diff(original: str, refactored: str, file_path: str) -> str:
+    """Формирует стандартный патч в формате unified diff."""
+    diff_lines = difflib.unified_diff(
+        original.splitlines(keepends=True),
+        refactored.splitlines(keepends=True),
+        fromfile=f"a/{file_path}",
+        tofile=f"b/{file_path}",
+    )
+    return "".join(diff_lines)
+
+
+def _is_valid_python(source: str) -> bool:
+    """Проверяет, что результат преобразования синтаксически корректен."""
+    try:
+        ast.parse(source)
+        return True
+    except SyntaxError:
+        return False
+
+
+class _UnusedImportRemover(cst.CSTTransformer):
+    """Удаляет указанный неиспользуемый импорт, сохраняя остальные имена в строке."""
+
+    def __init__(self, target_name: str) -> None:
+        self.target_name = target_name
+
+    def _alias_bound_name(self, alias: cst.ImportAlias) -> str:
+        if alias.asname is not None and isinstance(alias.asname.name, cst.Name):
+            return alias.asname.name.value
+        if isinstance(alias.name, cst.Name):
+            return alias.name.value
+        if isinstance(alias.name, cst.Attribute):
+            # Для import a.b.c связанное имя в области видимости — 'a'
+            curr: cst.BaseExpression = alias.name
+            while isinstance(curr, cst.Attribute):
+                curr = curr.value
+            if isinstance(curr, cst.Name):
+                return curr.value
+        return ""
+
+    def leave_Import(
+        self, original_node: cst.Import, updated_node: cst.Import
+    ) -> cst.Import | cst.RemovalSentinel:
+        remaining = [a for a in updated_node.names if self._alias_bound_name(a) != self.target_name]
+        if not remaining:
+            return cst.RemoveFromParent()
+        if len(remaining) != len(updated_node.names):
+            # Убираем лишнюю запятую у последнего оставшегося элемента
+            remaining[-1] = remaining[-1].with_changes(comma=cst.MaybeSentinel.DEFAULT)
+            return updated_node.with_changes(names=remaining)
+        return updated_node
+
+    def leave_ImportFrom(
+        self, original_node: cst.ImportFrom, updated_node: cst.ImportFrom
+    ) -> cst.ImportFrom | cst.RemovalSentinel:
+        if isinstance(updated_node.names, cst.ImportStar):
+            return updated_node
+        remaining = [a for a in updated_node.names if self._alias_bound_name(a) != self.target_name]
+        if not remaining:
+            return cst.RemoveFromParent()
+        if len(remaining) != len(updated_node.names):
+            remaining[-1] = remaining[-1].with_changes(comma=cst.MaybeSentinel.DEFAULT)
+            return updated_node.with_changes(names=remaining)
+        return updated_node
+
+
+class _UnreachableCodeRemover(cst.CSTTransformer):
+    """Удаляет недостижимые операторы после return/raise/break/continue внутри функции."""
+
+    def __init__(self, func_name: str) -> None:
+        self.func_name = func_name
+        self._in_target = False
+
+    def visit_FunctionDef(self, node: cst.FunctionDef) -> bool | None:
+        if node.name.value == self.func_name:
+            self._in_target = True
+        return True
+
+    def leave_FunctionDef(
+        self, original_node: cst.FunctionDef, updated_node: cst.FunctionDef
+    ) -> cst.FunctionDef:
+        if original_node.name.value == self.func_name:
+            self._in_target = False
+        return updated_node
+
+    def leave_IndentedBlock(
+        self, original_node: cst.IndentedBlock, updated_node: cst.IndentedBlock
+    ) -> cst.IndentedBlock:
+        if not self._in_target:
+            return updated_node
+
+        new_body: list[cst.BaseStatement] = []
+        for stmt in updated_node.body:
+            new_body.append(stmt)
+            if isinstance(stmt, cst.SimpleStatementLine) and any(
+                isinstance(small, (cst.Return, cst.Raise, cst.Break, cst.Continue))
+                for small in stmt.body
+            ):
+                # Все последующие операторы в этом блоке недостижимы
+                break
+
+        if len(new_body) != len(updated_node.body):
+            return updated_node.with_changes(body=new_body)
+        return updated_node
+
+
+class _GuardClauseTransformer(cst.CSTTransformer):
+    """Заменяет вложенный if без else перед return на граничный оператор (guard clause)."""
+
+    def __init__(self, func_name: str) -> None:
+        self.func_name = func_name
+
+    def leave_FunctionDef(
+        self, original_node: cst.FunctionDef, updated_node: cst.FunctionDef
+    ) -> cst.FunctionDef:
+        if updated_node.name.value != self.func_name:
+            return updated_node
+        if not isinstance(updated_node.body, cst.IndentedBlock):
+            return updated_node
+
+        stmts = list(updated_node.body.body)
+        # Ищем паттерн: [..., if cond: <IndentedBlock>, return <fallback>]
+        if len(stmts) >= 2 and isinstance(stmts[-2], cst.If) and stmts[-2].orelse is None:
+            if_node = stmts[-2]
+            fallback_stmt = stmts[-1]
+            is_return_fallback = isinstance(fallback_stmt, cst.SimpleStatementLine) and any(
+                isinstance(s, cst.Return) for s in fallback_stmt.body
+            )
+            if is_return_fallback and isinstance(if_node.body, cst.IndentedBlock):
+                negated_test = cst.UnaryOperation(
+                    operator=cst.Not(),
+                    expression=if_node.test.with_changes(
+                        lpar=[cst.LeftParen()],
+                        rpar=[cst.RightParen()],
+                    ),
+                )
+                guard_if = cst.If(
+                    test=negated_test,
+                    body=cst.IndentedBlock(body=[fallback_stmt]),
+                )
+                lifted_body = list(if_node.body.body)
+                # Сохраняем fallback_stmt в конце, если поднятый блок не заканчивается return/raise
+                ends_with_terminator = bool(lifted_body) and isinstance(
+                    lifted_body[-1], cst.SimpleStatementLine
+                ) and any(
+                    isinstance(s, (cst.Return, cst.Raise)) for s in lifted_body[-1].body
+                )
+                tail = [] if ends_with_terminator else [fallback_stmt]
+                new_body = stmts[:-2] + [guard_if] + lifted_body + tail
+                return updated_node.with_changes(
+                    body=updated_node.body.with_changes(body=new_body)
+                )
+        return updated_node
+
+
+class _Pep8LocalRenamer(cst.CSTTransformer):
+    """Переименовывает локальные camelCase-переменные внутри целевой функции в snake_case."""
+
+    def __init__(self, func_name: str, rename_map: dict[str, str]) -> None:
+        self.func_name = func_name
+        self.rename_map = rename_map
+        self._depth = 0
+
+    def visit_FunctionDef(self, node: cst.FunctionDef) -> bool | None:
+        if node.name.value == self.func_name:
+            self._depth += 1
+        return True
+
+    def leave_FunctionDef(
+        self, original_node: cst.FunctionDef, updated_node: cst.FunctionDef
+    ) -> cst.FunctionDef:
+        if original_node.name.value == self.func_name:
+            self._depth -= 1
+        return updated_node
+
+    def leave_Attribute(
+        self, original_node: cst.Attribute, updated_node: cst.Attribute
+    ) -> cst.Attribute:
+        # Не переименовываем имя атрибута obj.camelAttr, меняем только obj
+        if updated_node.attr.value != original_node.attr.value:
+            return updated_node.with_changes(attr=original_node.attr)
+        return updated_node
+
+    def leave_Name(self, original_node: cst.Name, updated_node: cst.Name) -> cst.Name:
+        if self._depth > 0 and updated_node.value in self.rename_map:
+            return updated_node.with_changes(value=self.rename_map[updated_node.value])
+        return updated_node
+
+
+def _collect_camel_case_locals(source: str, func_name: str) -> dict[str, str]:
+    """Находит локальные переменные в camelCase внутри функции (без параметров)."""
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+            params = {
+                a.arg
+                for a in (
+                    list(node.args.posonlyargs)
+                    + list(node.args.args)
+                    + list(node.args.kwonlyargs)
+                )
+            }
+            if node.args.vararg:
+                params.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                params.add(node.args.kwarg.arg)
+
+            local_stores = {
+                n.id
+                for n in ast.walk(node)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+            }
+            rename_map: dict[str, str] = {}
+            for var in sorted(local_stores - params):
+                # Ищем именно camelCase (начинается со строчной, содержит заглавную)
+                if var and var[0].islower() and any(ch.isupper() for ch in var):
+                    snake = to_snake_case(var)
+                    if snake != var and snake not in local_stores and snake not in params:
+                        rename_map[var] = snake
+            return rename_map
+    return {}
+
+
+def _extract_method_source(source: str, func_name: str) -> str | None:
+    """Выделяет первую половину безопасного блока длинной функции в вспомогательную."""
+    # Не выделяем повторно уже сгенерированные вспомогательные функции
+    if func_name.startswith("_extracted_"):
+        return None
+
+    tree = ast.parse(source)
+    target_fn: ast.FunctionDef | None = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == func_name:
+            target_fn = node
+            break
+
+    if target_fn is None or len(target_fn.body) < 6:
+        return None
+
+    # Выделяем первую половину тела функции, чтобы обе функции стали короче
+    start_idx = 1
+    end_idx = max(start_idx + 2, len(target_fn.body) // 2 + 1)
+    end_idx = min(end_idx, len(target_fn.body) - 1)
+    chunk = target_fn.body[start_idx:end_idx]
+
+    # Не выделяем блок, если внутри есть return/yield/break/continue
+    for stmt in chunk:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, (ast.Return, ast.Yield, ast.YieldFrom, ast.Break, ast.Continue)):
+                return None
+
+    # Анализируем переменные до, внутри и после выделяемого блока
+    def _names_in(stmts: list[ast.stmt], ctx_type: type) -> set[str]:
+        return {
+            n.id
+            for s in stmts
+            for n in ast.walk(s)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ctx_type)
+        }
+
+    param_names = {a.arg for a in target_fn.args.args}
+    defined_before = param_names | _names_in(target_fn.body[:start_idx], ast.Store)
+    loaded_in_chunk = _names_in(chunk, ast.Load)
+    stored_in_chunk = _names_in(chunk, ast.Store)
+    loaded_after = _names_in(target_fn.body[end_idx:], ast.Load)
+
+    in_params = sorted(defined_before & (loaded_in_chunk | stored_in_chunk))
+    out_vars = sorted(stored_in_chunk & loaded_after)
+    if not out_vars:
+        return None
+
+    # Подбираем уникальное имя вспомогательной функции, чтобы избежать коллизии и рекурсии
+    existing_names = {
+        n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    base_helper = f"_extracted_{func_name}"
+    helper_name = base_helper
+    suffix = 2
+    while helper_name in existing_names:
+        helper_name = f"{base_helper}_{suffix}"
+        suffix += 1
+
+    # Используем LibCST для точной перестройки модуля с сохранением комментариев
+    module = cst.parse_module(source)
+    new_top_body: list[cst.BaseStatement] = []
+    transformed = False
+
+    for top_stmt in module.body:
+        if (
+            isinstance(top_stmt, cst.FunctionDef)
+            and top_stmt.name.value == func_name
+            and isinstance(top_stmt.body, cst.IndentedBlock)
+            and len(top_stmt.body.body) == len(target_fn.body)
+        ):
+            orig_stmts = list(top_stmt.body.body)
+            chunk_cst = orig_stmts[start_idx:end_idx]
+
+            # Формируем вспомогательную функцию _extracted_<func_name>(...)
+            ret_expr = ", ".join(out_vars)
+            helper_params = ", ".join(in_params)
+            helper_header = f"def {helper_name}({helper_params}):\n    pass\n"
+            helper_fn = cst.parse_statement(helper_header)
+            assert isinstance(helper_fn, cst.FunctionDef)
+            ret_stmt = cst.parse_statement(f"return {ret_expr}\n")
+            helper_fn = helper_fn.with_changes(
+                body=cst.IndentedBlock(body=chunk_cst + [ret_stmt])
+            )
+
+            # Вызов вспомогательной функции внутри исходной
+            call_stmt = cst.parse_statement(f"{ret_expr} = {helper_name}({helper_params})\n")
+            updated_fn = top_stmt.with_changes(
+                body=top_stmt.body.with_changes(
+                    body=orig_stmts[:start_idx] + [call_stmt] + orig_stmts[end_idx:]
+                )
+            )
+            new_top_body.append(helper_fn)
+            new_top_body.append(updated_fn)
+            transformed = True
+        else:
+            new_top_body.append(top_stmt)
+
+    if not transformed:
+        return None
+    return module.with_changes(body=new_top_body).code
+
+
+class RefactoringEngine:
+    """Единая точка генерации предложений по рефакторингу и unified diff."""
+
+    def refactor_remove_dead_code(
+        self, source: str, file_path: str, symbol_name: str
+    ) -> PatchProposal | None:
+        """Удаляет неиспользуемый импорт или недостижимый код в функции."""
+        module = cst.parse_module(source)
+        updated = module.visit(_UnusedImportRemover(symbol_name))
+        if updated.code == source:
+            updated = module.visit(_UnreachableCodeRemover(symbol_name))
+        return self._finalize("remove_dead_code", source, updated.code, file_path)
+
+    def refactor_guard_clauses(self, source: str, file_path: str, func_name: str) -> PatchProposal | None:
+        """Уменьшает вложенность условий с помощью граничного оператора (Guard Clause)."""
+        module = cst.parse_module(source)
+        updated = module.visit(_GuardClauseTransformer(func_name))
+        return self._finalize("guard_clauses", source, updated.code, file_path)
+
+    def refactor_rename_pep8(self, source: str, file_path: str, func_name: str) -> PatchProposal | None:
+        """Переименовывает локальные camelCase-переменные функции в snake_case."""
+        rename_map = _collect_camel_case_locals(source, func_name)
+        if not rename_map:
+            return None
+        module = cst.parse_module(source)
+        updated = module.visit(_Pep8LocalRenamer(func_name, rename_map))
+        return self._finalize("rename_pep8", source, updated.code, file_path)
+
+    def refactor_extract_method(self, source: str, file_path: str, func_name: str) -> PatchProposal | None:
+        """Выделяет безопасный блок длинной функции в вспомогательную функцию."""
+        refactored = _extract_method_source(source, func_name)
+        if refactored is None:
+            return None
+        return self._finalize("extract_method", source, refactored, file_path)
+
+    def propose_patch(
+        self,
+        source: str,
+        file_path: str,
+        smell_type: str,
+        symbol_name: str,
+    ) -> PatchProposal | None:
+        """Подбирает и генерирует подходящий патч рефакторинга по типу запаха кода."""
+        try:
+            if smell_type == "dead_code":
+                return self.refactor_remove_dead_code(source, file_path, symbol_name)
+            if smell_type == "deep_nesting":
+                return self.refactor_guard_clauses(source, file_path, symbol_name)
+            if smell_type == "long_method":
+                proposal = self.refactor_extract_method(source, file_path, symbol_name)
+                if proposal is not None:
+                    return proposal
+                return self.refactor_rename_pep8(source, file_path, symbol_name)
+            # Для остальных запахов проверяем возможность приведения локальных имён к PEP 8
+            return self.refactor_rename_pep8(source, file_path, symbol_name)
+        except (cst.ParserSyntaxError, SyntaxError, ValueError):
+            return None
+
+    def _finalize(
+        self,
+        refactoring_type: str,
+        original: str,
+        refactored: str,
+        file_path: str,
+    ) -> PatchProposal | None:
+        """Проверяет отличие кода, валидность синтаксиса и формирует unified diff."""
+        if refactored == original or not _is_valid_python(refactored):
+            return None
+        diff_text = build_unified_diff(original, refactored, file_path)
+        if not diff_text:
+            return None
+        return PatchProposal(
+            refactoring_type=refactoring_type,
+            original_source=original,
+            refactored_source=refactored,
+            unified_diff=diff_text,
+        )
+
+==============================================================================
+ФАЙЛ: backend/app/services/sandbox.py
+==============================================================================
+"""Сервис изолированной верификации рефакторинга в Docker-песочнице.
+
+Поддерживает два безопасных режима работы:
+1) Через внутренний сервис worker и очередь Redis (SANDBOX_USE_REDIS_WORKER=true):
+   публичный backend НЕ имеет доступа к docker.sock; он передаёт tar-архив копии
+   проекта в Redis, а внутренний worker запускает одноразовый kr-sandbox:1.0.
+2) Прямой запуск docker run на локальной машине разработчика (SANDBOX_USE_REDIS_WORKER=false).
+Ни в одном из режимов чужой код не исполняется в основном процессе сервера.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from backend.app.core.config import get_settings
+
+# Максимальный размер сохраняемого лога песочницы (защита БД и ОЗУ)
+MAX_LOG_CHARS = 16_000
+SANDBOX_JOBS_QUEUE = "sandbox:jobs"
+
+
+@dataclass
+class VerificationResult:
+    """Результат запуска тестов проекта в изолированной Docker-песочнице."""
+
+    sandbox_status: str  # passed | no_tests | failed | timeout | sandbox_unavailable
+    exit_code: int
+    duration_ms: int
+    output_log: str
+
+
+def pack_directory_to_b64_tar(project_dir: Path) -> str:
+    """Упаковывает каталог проекта в tar-архив (base64) для передачи воркеру."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for item in sorted(project_dir.rglob("*")):
+            if item.is_file():
+                arcname = str(item.relative_to(project_dir)).replace("\\", "/")
+                tar.add(item, arcname=arcname)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class SandboxVerifier:
+    """Оркестратор одноразового Docker-контейнера для прогона тестов проекта."""
+
+    def build_docker_command(self, copy_dir: Path, container_name: str) -> list[str]:
+        """Формирует список аргументов docker run с жёсткими флагами изоляции."""
+        settings = get_settings()
+        return [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
+            "--memory",
+            settings.sandbox_memory_limit,
+            "--memory-swap",
+            settings.sandbox_memory_limit,
+            "--cpus",
+            settings.sandbox_cpu_limit,
+            "--pids-limit",
+            "128",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "10001:10001",
+            "-v",
+            f"{copy_dir.resolve()}:/work:rw",
+            "-w",
+            "/work",
+            settings.sandbox_image,
+            "pytest",
+            "-q",
+        ]
+
+    def _run_via_redis_worker(self, project_dir: Path, timeout: int) -> VerificationResult:
+        """Отправляет задачу верификации в Redis-очередь внутреннему сервису worker."""
+        import redis
+
+        settings = get_settings()
+        job_id = uuid.uuid4().hex
+        result_key = f"sandbox:result:{job_id}"
+        started = time.monotonic()
+
+        payload = {
+            "job_id": job_id,
+            "result_key": result_key,
+            "timeout_seconds": timeout,
+            "archive_b64": pack_directory_to_b64_tar(project_dir),
+        }
+
+        try:
+            client = redis.Redis.from_url(
+                settings.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=timeout + 25,
+            )
+            client.rpush(SANDBOX_JOBS_QUEUE, json.dumps(payload))
+            raw = client.blpop(result_key, timeout=timeout + 15)
+        except Exception as exc:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            return VerificationResult(
+                sandbox_status="sandbox_unavailable",
+                exit_code=-1,
+                duration_ms=duration_ms,
+                output_log=f"Очередь верификации Redis недоступна: {exc}",
+            )
+
+        if raw is None:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            return VerificationResult(
+                sandbox_status="timeout",
+                exit_code=124,
+                duration_ms=duration_ms,
+                output_log="Внутренний воркер песочницы не ответил в установленный срок.",
+            )
+
+        data = json.loads(raw[1])
+        return VerificationResult(
+            sandbox_status=str(data.get("sandbox_status", "failed")),
+            exit_code=int(data.get("exit_code", -1)),
+            duration_ms=int(data.get("duration_ms", 0)),
+            output_log=str(data.get("output_log", "")),
+        )
+
+    def run_tests(self, project_dir: Path, timeout_seconds: int | None = None) -> VerificationResult:
+        """Запускает pytest в изолированной Docker-песочнице (через worker или локально)."""
+        settings = get_settings()
+        timeout = timeout_seconds or settings.sandbox_timeout_seconds
+
+        if settings.sandbox_use_redis_worker:
+            return self._run_via_redis_worker(project_dir=project_dir, timeout=timeout)
+
+        container_name = f"kr-sandbox-{uuid.uuid4().hex[:12]}"
+
+        # Монтируем исключительно временную копию проекта, а не оригинал
+        temp_root = Path(tempfile.mkdtemp(prefix="kr_sandbox_"))
+        copy_dir = temp_root / "project"
+        started = time.monotonic()
+
+        try:
+            shutil.copytree(project_dir, copy_dir)
+            cmd = self.build_docker_command(copy_dir=copy_dir, container_name=container_name)
+
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except FileNotFoundError:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                return VerificationResult(
+                    sandbox_status="sandbox_unavailable",
+                    exit_code=-1,
+                    duration_ms=duration_ms,
+                    output_log="Docker CLI не найден на хосте; небезопасное исполнение отменено.",
+                )
+            except subprocess.TimeoutExpired:
+                # Принудительно завершаем зависший контейнер по имени
+                subprocess.run(
+                    ["docker", "kill", container_name],
+                    capture_output=True,
+                    check=False,
+                )
+                duration_ms = int((time.monotonic() - started) * 1000)
+                return VerificationResult(
+                    sandbox_status="timeout",
+                    exit_code=124,
+                    duration_ms=duration_ms,
+                    output_log=f"Превышен лимит времени выполнения песочницы ({timeout} с).",
+                )
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            combined_log = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            if len(combined_log) > MAX_LOG_CHARS:
+                combined_log = combined_log[:MAX_LOG_CHARS] + "\n...[вывод усечён]"
+
+            if proc.returncode == 0:
+                status_str = "passed"
+            elif proc.returncode == 5:
+                # Код 5 pytest означает отсутствие тестовых файлов в проекте
+                status_str = "no_tests"
+                combined_log = (
+                    "Предупреждение: в проекте не обнаружены автоматические тесты pytest.\n"
+                    + combined_log
+                ).strip()
+            else:
+                status_str = "failed"
+
+            return VerificationResult(
+                sandbox_status=status_str,
+                exit_code=proc.returncode,
+                duration_ms=duration_ms,
+                output_log=combined_log,
+            )
+        finally:
+            shutil.rmtree(temp_root, ignore_errors=True)
+
+==============================================================================
+ФАЙЛ: backend/app/worker.py
+==============================================================================
+"""Внутренний фоновый воркер изолированной верификации в Docker-песочнице.
+
+Работает во внутренней сети internal_net без публикации портов наружу.
+Получает задачи из очереди Redis (sandbox:jobs), создаёт временный Docker-том
+для одного проекта, запускает одноразовый контейнер kr-sandbox:1.0 со всеми
+флагами изоляции и возвращает результат верификации обратно в Redis.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import subprocess
+import time
+import uuid
+
+import redis
+
+from backend.app.core.config import get_settings
+from backend.app.services.sandbox import MAX_LOG_CHARS, SANDBOX_JOBS_QUEUE
+
+
+def execute_sandbox_job(archive_b64: str, timeout_seconds: int) -> dict:
+    """Распаковывает проект во временный том и запускает pytest в kr-sandbox:1.0."""
+    settings = get_settings()
+    job_uid = uuid.uuid4().hex[:12]
+    volume_name = f"kr_sb_vol_{job_uid}"
+    container_name = f"kr-sandbox-{job_uid}"
+    tar_bytes = base64.b64decode(archive_b64)
+    started = time.monotonic()
+
+    try:
+        # 1. Создаём изолированный временный том только для этой проверки
+        subprocess.run(
+            ["docker", "volume", "create", volume_name],
+            capture_output=True,
+            check=True,
+        )
+
+        # 2. Загружаем файлы проекта в том от непривилегированного UID 10001
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--network",
+                "none",
+                "--user",
+                "10001:10001",
+                "-v",
+                f"{volume_name}:/work:rw",
+                settings.sandbox_image,
+                "python",
+                "-c",
+                "import sys,tarfile; tarfile.open(fileobj=sys.stdin.buffer,mode='r:gz').extractall('/work')",
+            ],
+            input=tar_bytes,
+            capture_output=True,
+            timeout=20,
+            check=True,
+        )
+
+        # 3. Запускаем тесты в полностью изолированной песочнице
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
+            "--memory",
+            settings.sandbox_memory_limit,
+            "--memory-swap",
+            settings.sandbox_memory_limit,
+            "--cpus",
+            settings.sandbox_cpu_limit,
+            "--pids-limit",
+            "128",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "10001:10001",
+            "-e",
+            "PYTHONPATH=/work",
+            "-v",
+            f"{volume_name}:/work:rw",
+            "-w",
+            "/work",
+            settings.sandbox_image,
+            "pytest",
+            "-q",
+        ]
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            subprocess.run(["docker", "kill", container_name], capture_output=True, check=False)
+            return {
+                "sandbox_status": "timeout",
+                "exit_code": 124,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "output_log": f"Превышен лимит времени выполнения песочницы ({timeout_seconds} с).",
+            }
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        if len(combined) > MAX_LOG_CHARS:
+            combined = combined[:MAX_LOG_CHARS] + "\n...[вывод усечён]"
+
+        if proc.returncode == 0:
+            status_str = "passed"
+        elif proc.returncode == 5:
+            status_str = "no_tests"
+            combined = (
+                "Предупреждение: в проекте не обнаружены автоматические тесты pytest.\n"
+                + combined
+            ).strip()
+        else:
+            status_str = "failed"
+
+        return {
+            "sandbox_status": status_str,
+            "exit_code": proc.returncode,
+            "duration_ms": duration_ms,
+            "output_log": combined,
+        }
+    except Exception as exc:
+        return {
+            "sandbox_status": "sandbox_unavailable",
+            "exit_code": -1,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "output_log": f"Ошибка запуска песочницы в воркере: {exc}",
+        }
+    finally:
+        # Всегда удаляем временный том после завершения проверки
+        subprocess.run(["docker", "volume", "rm", "-f", volume_name], capture_output=True, check=False)
+
+
+def main() -> None:
+    """Основной цикл обработки очереди задач верификации из Redis."""
+    settings = get_settings()
+    client = redis.Redis.from_url(
+        settings.redis_url,
+        decode_responses=True,
+        socket_connect_timeout=5,
+        socket_timeout=15,
+    )
+    print(f"Sandbox worker запущен (очередь: {SANDBOX_JOBS_QUEUE}, образ: {settings.sandbox_image})")
+
+    while True:
+        try:
+            item = client.blpop(SANDBOX_JOBS_QUEUE, timeout=5)
+        except redis.exceptions.TimeoutError:
+            continue
+        if item is None:
+            continue
+        _, raw_payload = item
+        job = json.loads(raw_payload)
+        result = execute_sandbox_job(
+            archive_b64=job["archive_b64"],
+            timeout_seconds=int(job.get("timeout_seconds", settings.sandbox_timeout_seconds)),
+        )
+        result_key = job["result_key"]
+        client.rpush(result_key, json.dumps(result, ensure_ascii=False))
+        client.expire(result_key, 300)
+
+
+if __name__ == "__main__":
+    main()
+
+==============================================================================
+ФАЙЛ: ml/inference.py
+==============================================================================
+"""Сервис инференса ML-модели для приоритизации запахов кода.
+
+Используется серверной частью (FastAPI) для расчёта вероятности необходимости
+рефакторинга и категории приоритета. При отсутствии файла обученной модели
+переключается на прозрачный пороговый fallback с явным флагом is_fallback=True.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import joblib
+import pandas as pd
+
+from ml.features import FEATURE_COLUMNS
+
+
+@dataclass
+class PredictionResult:
+    """Результат инференса для одного фрагмента кода."""
+
+    ml_score: float
+    priority: str
+    model_version: str
+    is_fallback: bool
+
+
+class SmellPrioritizer:
+    """Обёртка над обученным scikit-learn конвейером приоритизации запахов."""
+
+    def __init__(
+        self,
+        model_path: Path = Path("ml/models/smell_prioritizer.joblib"),
+        metadata_path: Path = Path("ml/models/model_metadata.json"),
+    ) -> None:
+        self.model_path = model_path
+        self.metadata_path = metadata_path
+        self.model: Any = None
+        self.feature_columns: list[str] = list(FEATURE_COLUMNS)
+        self.high_threshold: float = 0.70
+        self.medium_threshold: float = 0.40
+        self.model_version: str = "fallback-rules-1.0"
+        self.is_fallback: bool = True
+        self._load()
+
+    def _load(self) -> None:
+        """Загружает сериализованную модель и метаданные, если они доступны."""
+        if not self.model_path.exists():
+            return
+
+        self.model = joblib.load(self.model_path)
+        self.is_fallback = False
+        self.model_version = "1.0.0"
+
+        if self.metadata_path.exists():
+            meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+            self.feature_columns = meta.get("feature_columns", list(FEATURE_COLUMNS))
+            thresholds = meta.get("priority_thresholds", {})
+            self.high_threshold = float(thresholds.get("high", 0.70))
+            self.medium_threshold = float(thresholds.get("medium", 0.40))
+            best_name = meta.get("best_model", "ml")
+            ver = meta.get("model_version", "1.0.0")
+            self.model_version = f"{best_name}-{ver}"
+
+    def _score_to_priority(self, score: float) -> str:
+        """Преобразует вероятность [0, 1] в категорию приоритета."""
+        if score >= self.high_threshold:
+            return "high"
+        if score >= self.medium_threshold:
+            return "medium"
+        return "low"
+
+    def _fallback_score(self, features: dict[str, float]) -> float:
+        """Вычисляет детерминированную оценку приоритета без обученной модели."""
+        cc = float(features.get("cyclomatic_complexity", 1.0))
+        loc = float(features.get("loc", 1.0))
+        nesting = float(features.get("max_nesting_depth", 0.0))
+        raw = 0.4 * (cc / 12.0) + 0.35 * (loc / 60.0) + 0.25 * (nesting / 4.0)
+        return round(max(0.0, min(1.0, raw)), 4)
+
+    def predict_one(self, features: dict[str, float]) -> PredictionResult:
+        """Оценивает приоритет рефакторинга для одного вектора признаков."""
+        if self.model is None:
+            score = self._fallback_score(features)
+            return PredictionResult(
+                ml_score=score,
+                priority=self._score_to_priority(score),
+                model_version=self.model_version,
+                is_fallback=True,
+            )
+
+        # Формируем DataFrame в точном порядке признаков обучения
+        row = {col: float(features.get(col, 0.0)) for col in self.feature_columns}
+        df_row = pd.DataFrame([row], columns=self.feature_columns)
+        prob = float(self.model.predict_proba(df_row)[0][1])
+        score = round(prob, 4)
+
+        return PredictionResult(
+            ml_score=score,
+            priority=self._score_to_priority(score),
+            model_version=self.model_version,
+            is_fallback=False,
+        )
+
+==============================================================================
+ФАЙЛ: frontend/src/pages/RunDashboardPage.tsx
+==============================================================================
+/**
+ * Главный рабочий экран: сводка метрик, фильтрация находок, просмотр кода и diff,
+ * подтверждение (с верификацией в песочнице) или отклонение патчей.
+ */
+
+import React, { useEffect, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { api } from "../api/client";
+import { DiffViewer } from "../components/DiffViewer";
+import { Layout } from "../components/Layout";
+import type { AnalysisRunDTO, FindingDTO, VerificationLogDTO } from "../types/api";
+
+const SMELL_LABELS: Record<string, string> = {
+  long_method: "Длинный метод",
+  god_class: "Большой класс (God Class)",
+  long_parameter_list: "Длинный список параметров",
+  deep_nesting: "Глубокая вложенность",
+  dead_code: "Мёртвый код / импорты",
+  duplicate_code: "Дублирование кода",
+};
+
+export const RunDashboardPage: React.FC = () => {
+  const { projectId = "", runId = "" } = useParams();
+  const navigate = useNavigate();
+
+  const [run, setRun] = useState<AnalysisRunDTO | null>(null);
+  const [findings, setFindings] = useState<FindingDTO[]>([]);
+  const [selected, setSelected] = useState<FindingDTO | null>(null);
+  const [fileCode, setFileCode] = useState<string>("");
+  const [lastLog, setLastLog] = useState<VerificationLogDTO | null>(null);
+
+  const [smellFilter, setSmellFilter] = useState("");
+  const [priorityFilter, setPriorityFilter] = useState("");
+  const [sortOrder, setSortOrder] = useState("score_desc");
+
+  const [loading, setLoading] = useState(true);
+  const [actionLoading, setActionLoading] = useState(false);
+  const [reanalyzing, setReanalyzing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const loadData = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [runs, items] = await Promise.all([
+        api.listProjectRuns(projectId),
+        api.listRunFindings(runId, {
+          smell_type: smellFilter || undefined,
+          priority: priorityFilter || undefined,
+          sort: sortOrder,
+        }),
+      ]);
+      const currentRun = runs.find((r) => r.id === runId) || null;
+      setRun(currentRun);
+      setFindings(items);
+      if (items.length > 0) {
+        setSelected((prev) => items.find((i) => i.id === prev?.id) || items[0]);
+      } else {
+        setSelected(null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Не удалось загрузить результаты анализа.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, runId, smellFilter, priorityFilter, sortOrder]);
+
+  useEffect(() => {
+    if (!selected || !projectId) {
+      setFileCode("");
+      return;
+    }
+    api
+      .getFileContent(projectId, selected.file_path)
+      .then((res) => setFileCode(res.content))
+      .catch(() => setFileCode("Не удалось загрузить исходный код файла."));
+  }, [selected, projectId]);
+
+  const handleApplyPatch = async (patchId: string) => {
+    setActionLoading(true);
+    setError(null);
+    setNotice(null);
+    setLastLog(null);
+    try {
+      const res = await api.applyPatch(patchId);
+      setLastLog(res.verification);
+      if (res.patch.status === "applied") {
+        setNotice("Патч успешно применён и верифицирован.");
+      } else {
+        setError(
+          `Верификация не пройдена (${res.verification.sandbox_status}). Выполнен автоматический откат.`
+        );
+      }
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Ошибка применения патча.");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleRejectPatch = async (patchId: string) => {
+    setActionLoading(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.rejectPatch(patchId);
+      setNotice("Предложение по рефакторингу отклонено.");
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Ошибка отклонения патча.");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleReanalyze = async () => {
+    setReanalyzing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const newRun = await api.analyzeProject(projectId);
+      navigate(`/projects/${projectId}/runs/${newRun.id}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Ошибка повторного анализа.");
+    } finally {
+      setReanalyzing(false);
+    }
+  };
+
+  const metrics = run?.metrics_after || run?.metrics_before;
+
+  return (
+    <Layout>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 12,
+          marginBottom: 16,
+        }}
+      >
+        <div>
+          <h1 style={{ margin: 0 }}>Результаты анализа и рефакторинга</h1>
+          <span style={{ color: "var(--muted)", fontSize: 13 }}>
+            Модель ML: {run?.model_version || "—"}
+          </span>
+        </div>
+        <div style={{ display: "flex", gap: 10 }}>
+          <Link to="/projects" className="btn btn-secondary">
+            К проектам
+          </Link>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={reanalyzing}
+            onClick={handleReanalyze}
+          >
+            {reanalyzing ? "Анализ..." : "Повторить анализ"}
+          </button>
+          <Link to={`/projects/${projectId}/runs/${runId}/report`} className="btn">
+            Отчёт и графики до/после
+          </Link>
+        </div>
+      </div>
+
+      {error && <div className="alert-error">{error}</div>}
+      {notice && <div className="alert-success">{notice}</div>}
+
+      {metrics && (
+        <div className="grid-4">
+          <div className="stat-card">
+            <div className="stat-label">Проанализировано файлов</div>
+            <div className="stat-value">{metrics.analyzed_files}</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-label">Найдено запахов</div>
+            <div className="stat-value">{metrics.total_findings}</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-label">Средняя сложность (CC)</div>
+            <div className="stat-value">{metrics.avg_cyclomatic_complexity}</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-label">Индекс сопровождаемости (MI)</div>
+            <div className="stat-value">{metrics.avg_maintainability_index}</div>
+          </div>
+        </div>
+      )}
+
+      <div className="card">
+        <div className="filters-row">
+          <div>
+            <label htmlFor="f-smell">Тип запаха кода</label>
+            <select
+              id="f-smell"
+              value={smellFilter}
+              onChange={(e) => setSmellFilter(e.target.value)}
+            >
+              <option value="">Все типы</option>
+              {Object.entries(SMELL_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="f-prio">Приоритет ML</label>
+            <select
+              id="f-prio"
+              value={priorityFilter}
+              onChange={(e) => setPriorityFilter(e.target.value)}
+            >
+              <option value="">Любой</option>
+              <option value="high">Высокий (High)</option>
+              <option value="medium">Средний (Medium)</option>
+              <option value="low">Низкий (Low)</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="f-sort">Сортировка</label>
+            <select
+              id="f-sort"
+              value={sortOrder}
+              onChange={(e) => setSortOrder(e.target.value)}
+            >
+              <option value="score_desc">Сначала высокий ML-приоритет</option>
+              <option value="score_asc">Сначала низкий ML-приоритет</option>
+              <option value="line_asc">По файлу и строке</option>
+            </select>
+          </div>
+        </div>
+
+        {loading ? (
+          <p>Загрузка находок...</p>
+        ) : findings.length === 0 ? (
+          <p style={{ color: "var(--muted)" }}>Находок по заданным фильтрам не обнаружено.</p>
+        ) : (
+          <div className="dashboard-split">
+            <div>
+              {findings.map((item) => (
+                <div
+                  key={item.id}
+                  className={`finding-item ${selected?.id === item.id ? "active" : ""}`}
+                  onClick={() => setSelected(item)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") setSelected(item);
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                    <strong>{SMELL_LABELS[item.smell_type] || item.smell_type}</strong>
+                    <span className={`badge badge-${item.priority}`}>
+                      {item.priority.toUpperCase()} ({item.ml_score.toFixed(2)})
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 4 }}>
+                    {item.file_path}:{item.start_line} — <code>{item.symbol_name}</code>
+                  </div>
+                  {item.patch && (
+                    <div style={{ marginTop: 6 }}>
+                      <span className="badge badge-status">
+                        Патч: {item.patch.refactoring_type} ({item.patch.status})
+                      </span>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div>
+              {selected && (
+                <div>
+                  <h3 style={{ marginTop: 0 }}>
+                    {selected.file_path}:{selected.start_line}–{selected.end_line} (
+                    {selected.symbol_name})
+                  </h3>
+
+                  {selected.patch ? (
+                    <div style={{ marginBottom: 18 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          marginBottom: 8,
+                          flexWrap: "wrap",
+                          gap: 8,
+                        }}
+                      >
+                        <strong>
+                          Предложенный рефакторинг: {selected.patch.refactoring_type} (
+                          {selected.patch.status})
+                        </strong>
+                        <div style={{ display: "flex", gap: 8 }}>
+                          <button
+                            type="button"
+                            className="btn btn-success"
+                            disabled={actionLoading || selected.patch.status === "applied"}
+                            onClick={() => handleApplyPatch(selected.patch!.id)}
+                          >
+                            {actionLoading ? "Верификация..." : "Применить (с проверкой)"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            disabled={actionLoading || selected.patch.status === "applied"}
+                            onClick={() => handleRejectPatch(selected.patch!.id)}
+                          >
+                            Отклонить
+                          </button>
+                        </div>
+                      </div>
+                      <DiffViewer diffText={selected.patch.unified_diff} />
+                    </div>
+                  ) : (
+                    <p style={{ color: "var(--muted)" }}>
+                      Для данного запаха кода автоматический diff-патч не сформирован (требуется
+                      ручной рефакторинг).
+                    </p>
+                  )}
+
+                  {lastLog && (
+                    <div style={{ marginBottom: 18 }}>
+                      <h4>Журнал Docker-песочницы ({lastLog.sandbox_status})</h4>
+                      <pre className="code-box" style={{ margin: 0 }}>
+                        {lastLog.output_log || "(пустой вывод)"}
+                      </pre>
+                    </div>
+                  )}
+
+                  <h4>Исходный код файла ({selected.file_path})</h4>
+                  <div className="code-box" role="region" aria-label="Исходный код файла">
+                    {fileCode.split("\n").map((lineText, idx) => {
+                      const lineNo = idx + 1;
+                      const isHighlighted =
+                        lineNo >= selected.start_line && lineNo <= selected.end_line;
+                      return (
+                        <div
+                          key={lineNo}
+                          className={`code-line ${isHighlighted ? "code-line-highlight" : ""}`}
+                        >
+                          <span className="code-line-num">{lineNo}</span>
+                          <span>{lineText || " "}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </Layout>
+  );
+};
