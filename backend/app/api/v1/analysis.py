@@ -256,6 +256,26 @@ def apply_patch(
         verifier=verifier,
     )
 
+    # Если файл сместился после другого патча в этом же запуске, перегенерируем diff по актуальному коду
+    if not applied_ok and result.sandbox_status == "syntax_error":
+        target_path = (project_dir / finding.file_path).resolve()
+        if target_path.is_relative_to(project_dir.resolve()) and target_path.is_file():
+            fresh_source = target_path.read_text(encoding="utf-8")
+            fresh_proposal = RefactoringEngine().propose_patch(
+                source=fresh_source,
+                file_path=finding.file_path,
+                smell_type=finding.smell_type,
+                symbol_name=finding.symbol_name,
+            )
+            if fresh_proposal is not None:
+                patch.unified_diff = fresh_proposal.unified_diff
+                applied_ok, result = apply_patch_with_verification(
+                    project_dir=project_dir,
+                    rel_file_path=finding.file_path,
+                    unified_diff=patch.unified_diff,
+                    verifier=verifier,
+                )
+
     log_entry = VerificationLog(
         patch_id=patch.id,
         sandbox_status=result.sandbox_status,
