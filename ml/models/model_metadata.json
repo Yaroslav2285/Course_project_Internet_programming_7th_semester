@@ -1,0 +1,98 @@
+{
+  "model_version": "1.0.0",
+  "best_model": "HistGradientBoosting",
+  "best_params": {
+    "clf__learning_rate": 0.1,
+    "clf__max_depth": 8
+  },
+  "best_cv_f1": 0.9917,
+  "random_state": 42,
+  "label_column": "heuristic_label",
+  "feature_columns": [
+    "loc",
+    "cyclomatic_complexity",
+    "max_nesting_depth",
+    "num_params",
+    "num_returns",
+    "num_branches",
+    "num_local_vars",
+    "num_calls",
+    "has_docstring",
+    "maintainability_index",
+    "comment_ratio"
+  ],
+  "priority_thresholds": {
+    "high": 0.7,
+    "medium": 0.4
+  },
+  "trained_at_utc": "2026-12-15T02:20:53.598125+00:00",
+  "train_samples": 8300,
+  "test_samples": 2123,
+  "feature_importance": {
+    "num_calls": 0.0,
+    "num_local_vars": 0.0,
+    "num_branches": 0.0,
+    "num_returns": 0.0,
+    "comment_ratio": 0.0,
+    "has_docstring": 0.0,
+    "maintainability_index": 0.0128,
+    "loc": 0.1653,
+    "num_params": 0.1988,
+    "max_nesting_depth": 0.2169,
+    "cyclomatic_complexity": 0.2214
+  },
+  "test_metrics": [
+    {
+      "model": "RuleBaseline (CC>=10 | LOC>=50)",
+      "cv_f1": null,
+      "precision": 0.9744,
+      "recall": 0.472,
+      "f1": 0.636,
+      "roc_auc": 0.9548,
+      "pr_auc": 0.8583,
+      "tn": 1960,
+      "fp": 2,
+      "fn": 85,
+      "tp": 76
+    },
+    {
+      "model": "LogisticRegression",
+      "cv_f1": 0.7942,
+      "precision": 0.5752,
+      "recall": 0.9503,
+      "f1": 0.7166,
+      "roc_auc": 0.9924,
+      "pr_auc": 0.9348,
+      "tn": 1849,
+      "fp": 113,
+      "fn": 8,
+      "tp": 153
+    },
+    {
+      "model": "RandomForest",
+      "cv_f1": 0.9598,
+      "precision": 0.9518,
+      "recall": 0.9814,
+      "f1": 0.9664,
+      "roc_auc": 0.9998,
+      "pr_auc": 0.9976,
+      "tn": 1954,
+      "fp": 8,
+      "fn": 3,
+      "tp": 158
+    },
+    {
+      "model": "HistGradientBoosting",
+      "cv_f1": 0.9917,
+      "precision": 0.9877,
+      "recall": 1.0,
+      "f1": 0.9938,
+      "roc_auc": 1.0,
+      "pr_auc": 1.0,
+      "tn": 1960,
+      "fp": 2,
+      "fn": 0,
+      "tp": 161
+    }
+  ]
+}
