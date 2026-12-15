@@ -308,9 +308,19 @@ def _extract_method_source(source: str, func_name: str) -> str | None:
     if not out_vars:
         return None
 
+    # Подбираем уникальное имя вспомогательной функции, чтобы избежать коллизии и рекурсии
+    existing_names = {
+        n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    base_helper = f"_extracted_{func_name}"
+    helper_name = base_helper
+    suffix = 2
+    while helper_name in existing_names:
+        helper_name = f"{base_helper}_{suffix}"
+        suffix += 1
+
     # Используем LibCST для точной перестройки модуля с сохранением комментариев
     module = cst.parse_module(source)
-    helper_name = f"_extracted_{func_name}"
     new_top_body: list[cst.BaseStatement] = []
     transformed = False
 
