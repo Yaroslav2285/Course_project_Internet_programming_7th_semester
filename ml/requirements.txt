@@ -1,0 +1,6 @@
+scikit-learn>=1.8.0
+pandas>=2.3.0
+numpy>=2.3.0
+joblib>=1.4.2
+radon>=6.0.1
+matplotlib>=3.10.0
