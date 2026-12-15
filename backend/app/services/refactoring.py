@@ -261,7 +261,11 @@ def _collect_camel_case_locals(source: str, func_name: str) -> dict[str, str]:
 
 
 def _extract_method_source(source: str, func_name: str) -> str | None:
-    """Выделяет безопасный блок линейных операторов длинной функции в вспомогательную."""
+    """Выделяет первую половину безопасного блока длинной функции в вспомогательную."""
+    # Не выделяем повторно уже сгенерированные вспомогательные функции
+    if func_name.startswith("_extracted_"):
+        return None
+
     tree = ast.parse(source)
     target_fn: ast.FunctionDef | None = None
     for node in tree.body:
@@ -272,9 +276,10 @@ def _extract_method_source(source: str, func_name: str) -> str | None:
     if target_fn is None or len(target_fn.body) < 6:
         return None
 
-    # Выбираем середину тела функции (без первого и последнего оператора)
+    # Выделяем первую половину тела функции, чтобы обе функции стали короче
     start_idx = 1
-    end_idx = len(target_fn.body) - 1
+    end_idx = max(start_idx + 2, len(target_fn.body) // 2 + 1)
+    end_idx = min(end_idx, len(target_fn.body) - 1)
     chunk = target_fn.body[start_idx:end_idx]
 
     # Не выделяем блок, если внутри есть return/yield/break/continue
