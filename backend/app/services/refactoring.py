@@ -178,7 +178,7 @@ class _GuardClauseTransformer(cst.CSTTransformer):
                     body=cst.IndentedBlock(body=[fallback_stmt]),
                 )
                 lifted_body = list(if_node.body.body)
-                # Оставляем fallback_stmt в конце, если поднятый блок не заканчивается безусловным return/raise
+                # Сохраняем fallback_stmt в конце, если поднятый блок не заканчивается return/raise
                 ends_with_terminator = bool(lifted_body) and isinstance(
                     lifted_body[-1], cst.SimpleStatementLine
                 ) and any(
