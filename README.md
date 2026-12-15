@@ -20,7 +20,7 @@
    ```powershell
    copy .env.example .env
    ```
-2. Проверьте конфигурацию и поднимите стек (`db`, `redis`, `backend`, `frontend`):
+2. Проверьте конфигурацию и поднимите стек (`db`, `redis`, `backend`, `worker`, `frontend`):
    ```powershell
    docker compose config
    docker compose up --build -d
@@ -40,9 +40,10 @@
    ```powershell
    python scripts/smoke_test.py
    ```
-7. Остановка и просмотр логов:
+7. Просмотр логов, обновление и остановка:
    ```powershell
-   docker compose logs -f backend
+   docker compose logs -f backend worker
+   docker compose up --build -d
    docker compose down
    ```
 
