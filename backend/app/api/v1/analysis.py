@@ -9,12 +9,27 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import get_current_user
-from backend.app.db.models import AnalysisRun, CodeFinding, Project, RefactoringPatch, User
+from backend.app.db.models import (
+    AnalysisRun,
+    CodeFinding,
+    Project,
+    RefactoringPatch,
+    User,
+    VerificationLog,
+)
 from backend.app.db.session import get_db
-from backend.app.schemas.analysis import AnalysisRunResponse, FindingResponse, PatchResponse
+from backend.app.schemas.analysis import (
+    AnalysisRunResponse,
+    FindingResponse,
+    PatchApplyResponse,
+    PatchResponse,
+    VerificationLogResponse,
+)
 from backend.app.services.analyzer import StaticAnalyzerService
 from backend.app.services.ml_service import get_ml_prioritizer
+from backend.app.services.patch_applier import apply_patch_with_verification
 from backend.app.services.refactoring import RefactoringEngine
+from backend.app.services.sandbox import SandboxVerifier
 
 router = APIRouter(tags=["analysis"])
 
@@ -196,3 +211,98 @@ def reject_patch(
     db.commit()
     db.refresh(patch)
     return patch
+
+
+def get_sandbox_verifier() -> SandboxVerifier:
+    """Фабрика SandboxVerifier (удобно подменять в модульных тестах через Depends)."""
+    return SandboxVerifier()
+
+
+@router.post("/patches/{patch_id}/apply", response_model=PatchApplyResponse)
+def apply_patch(
+    patch_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    verifier: SandboxVerifier = Depends(get_sandbox_verifier),
+) -> PatchApplyResponse:
+    """Применяет патч, верифицирует в Docker-песочнице и откатывает при ошибке."""
+    patch = db.query(RefactoringPatch).filter(RefactoringPatch.id == patch_id).first()
+    if patch is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Патч рефакторинга не найден.",
+        )
+
+    finding = patch.finding
+    run = finding.run
+    project = run.project
+    if project.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Доступ к патчу чужого проекта запрещён.",
+        )
+
+    if patch.status == "applied":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Патч уже был успешно применён.",
+        )
+
+    project_dir = Path(project.storage_path)
+    applied_ok, result = apply_patch_with_verification(
+        project_dir=project_dir,
+        rel_file_path=finding.file_path,
+        unified_diff=patch.unified_diff,
+        verifier=verifier,
+    )
+
+    log_entry = VerificationLog(
+        patch_id=patch.id,
+        sandbox_status=result.sandbox_status,
+        exit_code=result.exit_code,
+        duration_ms=result.duration_ms,
+        output_log=result.output_log,
+    )
+    db.add(log_entry)
+
+    if applied_ok:
+        patch.status = "applied"
+        # Пересчитываем сводные метрики проекта после успешного рефакторинга
+        updated_report = StaticAnalyzerService().analyze_project(project_dir)
+        run.metrics_after = updated_report.metrics_summary
+    else:
+        patch.status = "rolled_back"
+
+    db.commit()
+    db.refresh(patch)
+    db.refresh(log_entry)
+    db.refresh(run)
+
+    return PatchApplyResponse(
+        patch=PatchResponse.model_validate(patch),
+        verification=VerificationLogResponse.model_validate(log_entry),
+        metrics_after=run.metrics_after,
+    )
+
+
+@router.get("/patches/{patch_id}/logs", response_model=list[VerificationLogResponse])
+def list_patch_logs(
+    patch_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[VerificationLog]:
+    """Возвращает историю логов верификации для указанного патча."""
+    patch = db.query(RefactoringPatch).filter(RefactoringPatch.id == patch_id).first()
+    if patch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Патч не найден.")
+    if patch.finding.run.project.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Доступ к логам чужого проекта запрещён.",
+        )
+    return (
+        db.query(VerificationLog)
+        .filter(VerificationLog.patch_id == patch.id)
+        .order_by(VerificationLog.created_at.desc())
+        .all()
+    )
