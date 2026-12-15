@@ -1,0 +1,50 @@
+flowchart TB
+    subgraph Client["Клиент (Браузер — React + TypeScript + Vite)"]
+        UI["Веб-интерфейс (SPA)"]
+        DiffView["Редактор кода и Diff-viewer"]
+        Charts["Графики метрик (Recharts)"]
+    end
+
+    subgraph Backend["Серверная часть (Python + FastAPI)"]
+        API["REST API + Pydantic + Rate Limiter"]
+        Auth["Модуль аутентификации (JWT / bcrypt)"]
+        Upload["Загрузка и валидация (ZIP / Git URL)"]
+        Analyzer["Статический анализатор (AST + Radon)"]
+        ML["Сервис ML-инференса (scikit-learn / joblib)"]
+        Refactor["Движок рефакторинга (LibCST + diff)"]
+        Verifier["Оркестратор верификации и отката"]
+        Reports["Генератор отчётов (JSON / PDF)"]
+    end
+
+    subgraph Infra["Хранилище и изоляция"]
+        DB[("PostgreSQL")]
+        Redis[("Redis (очередь задач)")]
+        FS["Локальное хранилище проектов"]
+        Sandbox["Docker-песочница (без сети, лимиты CPU/RAM)"]
+    end
+
+    UI <-->|"HTTPS / JSON + JWT"| API
+    DiffView --- UI
+    Charts --- UI
+
+    API --> Auth
+    API --> Upload
+    API --> Analyzer
+    API --> Refactor
+    API --> Verifier
+    API --> Reports
+
+    Analyzer --> ML
+    Upload --> FS
+    Analyzer --> FS
+    Refactor --> FS
+    Verifier -->|"Запуск pytest в изоляции"| Sandbox
+    Sandbox -->|"Код возврата и логи"| Verifier
+
+    Auth --> DB
+    Upload --> DB
+    Analyzer --> DB
+    Refactor --> DB
+    Verifier --> DB
+    Reports --> DB
+    API <--> Redis
