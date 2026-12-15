@@ -155,8 +155,16 @@ def _find_unreachable_lines(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -
 
 
 def _normalize_function_body_hash(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-    """Вычисляет структурный SHA-256 хеш тела функции без учёта имени функции и строк."""
-    body_dump = "".join(ast.dump(stmt, include_attributes=False) for stmt in func_node.body)
+    """Вычисляет структурный SHA-256 хеш тела функции без учёта имени, строк и docstring."""
+    stmts = list(func_node.body)
+    if (
+        stmts
+        and isinstance(stmts[0], ast.Expr)
+        and isinstance(stmts[0].value, ast.Constant)
+        and isinstance(stmts[0].value.value, str)
+    ):
+        stmts = stmts[1:]
+    body_dump = "".join(ast.dump(stmt, include_attributes=False) for stmt in stmts)
     return hashlib.sha256(body_dump.encode("utf-8")).hexdigest()
 
 
