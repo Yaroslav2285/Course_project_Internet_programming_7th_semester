@@ -1,0 +1,18 @@
+Список использованной литературы
+
+1. Фаулер М. Рефакторинг: улучшение проекта существующего кода / М. Фаулер ; пер. с англ. — 2-е изд. — СПб. : Питер, 2019. — 448 с. [ТРЕБУЕТ ПРОВЕРКИ: сверить точный год издания и число страниц выбранного экземпляра].
+2. Физерс М. Эффективная работа с унаследованным кодом / М. Физерс ; пер. с англ. — М. : Вильямс, 2009. — 400 с. [ТРЕБУЕТ ПРОВЕРКИ: сверить год издания и число страниц].
+3. McCabe T. J. A Complexity Measure // IEEE Transactions on Software Engineering. — 1976. — Vol. SE-2, No. 4. — P. 308–320. [ТРЕБУЕТ ПРОВЕРКИ: сверить выходные данные в IEEE Xplore / Google Scholar].
+4. Oman P., Hagemeister J. Metrics for Assessing a Software System's Maintainability // Proceedings of the Conference on Software Maintenance. — 1992. — P. 337–344. [ТРЕБУЕТ ПРОВЕРКИ: сверить выходные данные в IEEE Xplore / Google Scholar].
+5. Pedregosa F. et al. Scikit-learn: Machine Learning in Python // Journal of Machine Learning Research. — 2011. — Vol. 12. — P. 2825–2830. [ТРЕБУЕТ ПРОВЕРКИ: при необходимости указать авторов по ГОСТ Р 7.0.5].
+6. Python Software Foundation. ast — Abstract Syntax Trees : официальная документация Python 3 [Электронный ресурс]. — URL: https://docs.python.org/3/library/ast.html (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
+7. Meta Platforms, Inc. LibCST — A Concrete Syntax Tree Parser and Serializer Library for Python : официальная документация [Электронный ресурс]. — URL: https://libcst.readthedocs.io/ (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
+8. Lacchia M. Radon — Code Metrics in Python : официальная документация [Электронный ресурс]. — URL: https://radon.readthedocs.io/ (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
+9. FastAPI — Modern, fast web framework for building APIs with Python : официальная документация [Электронный ресурс]. — URL: https://fastapi.tiangolo.com/ (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
+10. SQLAlchemy — The Database Toolkit for Python : официальная документация [Электронный ресурс]. — URL: https://docs.sqlalchemy.org/ (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
+11. React — The library for web and native user interfaces : официальная документация [Электронный ресурс]. — URL: https://react.dev/ (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
+12. Docker, Inc. Docker Documentation : официальная документация [Электронный ресурс]. — URL: https://docs.docker.com/ (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
+13. SonarSource S.A. SonarQube Documentation : официальная документация [Электронный ресурс]. — URL: https://docs.sonarsource.com/sonarqube-server/ (дата обращения: <<ВСТАВИТЬ ДАТУ>>). [ТРЕБУЕТ ПРОВЕРКИ: актуальный URL].
+14. Astral Software Inc. Ruff — An extremely fast Python linter and code formatter : официальная документация [Электронный ресурс]. — URL: https://docs.astral.sh/ruff/ (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
+15. PyCQA. Pylint — Static Code Analyser for Python : официальная документация [Электронный ресурс]. — URL: https://pylint.readthedocs.io/ (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
+16. JetBrains s.r.o. PyCharm Documentation — Refactoring [Электронный ресурс]. — URL: https://www.jetbrains.com/help/pycharm/refactoring-source-code.html (дата обращения: <<ВСТАВИТЬ ДАТУ>>).
