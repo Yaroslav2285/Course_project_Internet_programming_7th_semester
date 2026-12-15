@@ -107,7 +107,12 @@ class SandboxVerifier:
         }
 
         try:
-            client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
+            client = redis.Redis.from_url(
+                settings.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=timeout + 25,
+            )
             client.rpush(SANDBOX_JOBS_QUEUE, json.dumps(payload))
             raw = client.blpop(result_key, timeout=timeout + 15)
         except Exception as exc:

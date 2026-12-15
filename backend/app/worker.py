@@ -152,11 +152,19 @@ def execute_sandbox_job(archive_b64: str, timeout_seconds: int) -> dict:
 def main() -> None:
     """Основной цикл обработки очереди задач верификации из Redis."""
     settings = get_settings()
-    client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
+    client = redis.Redis.from_url(
+        settings.redis_url,
+        decode_responses=True,
+        socket_connect_timeout=5,
+        socket_timeout=15,
+    )
     print(f"Sandbox worker запущен (очередь: {SANDBOX_JOBS_QUEUE}, образ: {settings.sandbox_image})")
 
     while True:
-        item = client.blpop(SANDBOX_JOBS_QUEUE, timeout=5)
+        try:
+            item = client.blpop(SANDBOX_JOBS_QUEUE, timeout=5)
+        except redis.exceptions.TimeoutError:
+            continue
         if item is None:
             continue
         _, raw_payload = item
