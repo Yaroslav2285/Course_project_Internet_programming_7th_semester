@@ -9,6 +9,7 @@ psycopg[binary]
 PyJWT
 argon2-cffi
 python-multipart
+radon
 httpx
 pytest
 pytest-cov
