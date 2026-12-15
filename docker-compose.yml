@@ -1,0 +1,86 @@
+# Полный стек системы автоматического рефакторинга legacy-кода.
+# Порты db (PostgreSQL) и redis наружу НЕ публикуются (только внутренняя сеть internal_net).
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-legacy_refactor}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-legacy_refactor}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-legacy_refactor}
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_DIR: /app/storage/projects
+    volumes:
+      - projects_data:/app/storage/projects
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal_net
+      - edge_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - edge_net
+
+  # Образ песочницы собирается отдельно (не является долгоживущим сервисом):
+  # docker compose --profile sandbox build sandbox
+  sandbox:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    image: kr-sandbox:1.0
+    profiles: ["sandbox"]
+
+volumes:
+  postgres_data:
+  projects_data:
+
+networks:
+  internal_net:
+    driver: bridge
+    internal: true
+  edge_net:
+    driver: bridge
