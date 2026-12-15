@@ -6,13 +6,53 @@
 Веб-приложение для статического анализа legacy-проектов на языке Python, выявления и приоритизации запахов кода с помощью моделей машинного обучения, формирования предложений по рефакторингу в формате unified diff и изолированной верификации изменений в Docker-песочнице.
 
 ## Структура репозитория
-- `/backend` — серверная часть (FastAPI, анализатор, ML-инференс, движок рефакторинга, API)
+- `/backend` — серверная часть (FastAPI, анализатор, ML-инференс, движок рефакторинга LibCST, песочница, отчёты)
 - `/ml` — подготовка данных, обучение и оценка моделей
-- `/frontend` — клиентское SPA-приложение (React + TypeScript + Vite)
-- `/sandbox` — конфигурация изолированного Docker-контейнера для прогона тестов
+- `/frontend` — клиентское SPA-приложение (React + TypeScript + Vite + Recharts)
+- `/sandbox` — минимальный Docker-образ изолированной песочницы (UID 10001, только Python + pytest)
+- `/scripts` — инициализация демо-пользователя (`init_db.py`) и дымовой тест (`smoke_test.py`)
 - `/tests` — модульные, интеграционные и e2e-тесты
-- `/docs` — паспорт проекта, разделы пояснительной записки, диаграммы, материалы к защите
-- `/sample_legacy` — контрольный legacy-проект для демонстрации и тестирования
+- `/docs` — паспорт проекта, разделы пояснительной записки, диаграммы Mermaid, материалы к защите
 
-## Статус разработки
-Выполнен Шаг 1: инициализация репозитория, паспорт проекта (`docs/00_passport.txt`) и проект бланка задания (`docs/01_task_form.txt`). Инструкции по запуску и воспроизведению ML-модели будут добавлены на последующих шагах.
+## Запуск через Docker (рекомендуется)
+
+1. Скопируйте шаблон переменных окружения и задайте свои секреты:
+   ```powershell
+   copy .env.example .env
+   ```
+2. Проверьте конфигурацию и поднимите стек (`db`, `redis`, `backend`, `frontend`):
+   ```powershell
+   docker compose config
+   docker compose up --build -d
+   docker compose ps
+   ```
+3. Соберите образ изолированной песочницы (одноразовые контейнеры верификации):
+   ```powershell
+   docker compose --profile sandbox build sandbox
+   ```
+4. Выполните миграции БД и создайте демонстрационного пользователя:
+   ```powershell
+   docker compose exec backend alembic -c backend/alembic.ini upgrade head
+   docker compose exec backend python scripts/init_db.py
+   ```
+5. Откройте веб-приложение в браузере: `http://127.0.0.1:8080`
+6. Запустите дымовой тест полного стека:
+   ```powershell
+   python scripts/smoke_test.py
+   ```
+7. Остановка и просмотр логов:
+   ```powershell
+   docker compose logs -f backend
+   docker compose down
+   ```
+
+## Воспроизведение ML-модели (локально)
+Крупные датасеты и файлы `.joblib` не хранятся в Git. Чтобы обучить модель локально:
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install --prefer-binary -r ml/requirements.txt
+python -m ml.prepare_dataset --use-stdlib
+python -m ml.train
+```
+Модель сохранится в `ml/models/smell_prioritizer.joblib`, графики — в `ml/artifacts/`.
