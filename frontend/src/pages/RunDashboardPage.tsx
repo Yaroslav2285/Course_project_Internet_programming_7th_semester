@@ -4,7 +4,7 @@
  */
 
 import React, { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import { DiffViewer } from "../components/DiffViewer";
 import { Layout } from "../components/Layout";
@@ -21,6 +21,7 @@ const SMELL_LABELS: Record<string, string> = {
 
 export const RunDashboardPage: React.FC = () => {
   const { projectId = "", runId = "" } = useParams();
+  const navigate = useNavigate();
 
   const [run, setRun] = useState<AnalysisRunDTO | null>(null);
   const [findings, setFindings] = useState<FindingDTO[]>([]);
@@ -34,6 +35,7 @@ export const RunDashboardPage: React.FC = () => {
 
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
+  const [reanalyzing, setReanalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -118,6 +120,20 @@ export const RunDashboardPage: React.FC = () => {
     }
   };
 
+  const handleReanalyze = async () => {
+    setReanalyzing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const newRun = await api.analyzeProject(projectId);
+      navigate(`/projects/${projectId}/runs/${newRun.id}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Ошибка повторного анализа.");
+    } finally {
+      setReanalyzing(false);
+    }
+  };
+
   const metrics = run?.metrics_after || run?.metrics_before;
 
   return (
@@ -142,6 +158,14 @@ export const RunDashboardPage: React.FC = () => {
           <Link to="/projects" className="btn btn-secondary">
             К проектам
           </Link>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={reanalyzing}
+            onClick={handleReanalyze}
+          >
+            {reanalyzing ? "Анализ..." : "Повторить анализ"}
+          </button>
           <Link to={`/projects/${projectId}/runs/${runId}/report`} className="btn">
             Отчёт и графики до/после
           </Link>
