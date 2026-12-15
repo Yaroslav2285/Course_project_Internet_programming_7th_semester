@@ -10,6 +10,10 @@ PyJWT
 argon2-cffi
 python-multipart
 radon
+scikit-learn
+pandas
+numpy
+joblib
 httpx
 pytest
 pytest-cov
