@@ -340,9 +340,22 @@ export const RunDashboardPage: React.FC = () => {
                   )}
 
                   <h4>Исходный код файла ({selected.file_path})</h4>
-                  <pre className="code-box" style={{ margin: 0 }}>
-                    {fileCode}
-                  </pre>
+                  <div className="code-box" role="region" aria-label="Исходный код файла">
+                    {fileCode.split("\n").map((lineText, idx) => {
+                      const lineNo = idx + 1;
+                      const isHighlighted =
+                        lineNo >= selected.start_line && lineNo <= selected.end_line;
+                      return (
+                        <div
+                          key={lineNo}
+                          className={`code-line ${isHighlighted ? "code-line-highlight" : ""}`}
+                        >
+                          <span className="code-line-num">{lineNo}</span>
+                          <span>{lineText || " "}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>

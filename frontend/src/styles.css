@@ -287,6 +287,25 @@ select {
   color: #bfdbfe;
 }
 
+.code-line {
+  display: flex;
+  white-space: pre;
+  min-height: 19px;
+}
+
+.code-line-highlight {
+  background: rgba(234, 179, 8, 0.18);
+}
+
+.code-line-num {
+  width: 44px;
+  flex-shrink: 0;
+  text-align: right;
+  padding-right: 12px;
+  color: #64748b;
+  user-select: none;
+}
+
 .auth-wrapper {
   max-width: 420px;
   margin: 64px auto;
