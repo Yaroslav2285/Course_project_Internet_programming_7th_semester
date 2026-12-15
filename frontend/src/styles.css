@@ -87,6 +87,10 @@ a {
   align-items: start;
 }
 
+.dashboard-split > * {
+  min-width: 0;
+}
+
 @media (max-width: 960px) {
   .dashboard-split {
     grid-template-columns: 1fr;
