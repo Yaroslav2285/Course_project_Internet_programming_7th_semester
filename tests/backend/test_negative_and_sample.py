@@ -171,3 +171,58 @@ def test_end_to_end_sample_legacy_project(
     # Проверяем экспорт обоих форматов отчёта
     assert client.get(f"/api/v1/runs/{run_id}/report?format=json", headers=headers).status_code == 200
     assert client.get(f"/api/v1/runs/{run_id}/report?format=pdf", headers=headers).status_code == 200
+
+
+def test_sequential_multiple_patches_same_file(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет последовательное применение нескольких патчей к одному файлу без конфликта diff."""
+    monkeypatch.setattr(get_settings(), "storage_dir", tmp_path / "projects")
+
+    class _PassVerifier(SandboxVerifier):
+        def run_tests(self, project_dir: Path, timeout_seconds: int | None = None) -> VerificationResult:
+            return VerificationResult("passed", 0, 50, "5 passed")
+
+    client.app.dependency_overrides[get_sandbox_verifier] = lambda: _PassVerifier()
+
+    client.post(
+        "/api/v1/auth/register", json={"email": "seq@tulsu.ru", "password": "StrongPassword123"}
+    )
+    token = client.post(
+        "/api/v1/auth/login", json={"email": "seq@tulsu.ru", "password": "StrongPassword123"}
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    sample_dir = Path("sample_legacy")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(sample_dir.rglob("*.py")):
+            rel = str(file_path.relative_to(sample_dir)).replace("\\", "/")
+            zf.writestr(rel, file_path.read_bytes())
+
+    proj = client.post(
+        "/api/v1/projects/upload",
+        headers=headers,
+        data={"name": "SeqSample"},
+        files={"file": ("seq.zip", buf.getvalue(), "application/zip")},
+    ).json()
+
+    run = client.post(f"/api/v1/projects/{proj['id']}/analyze", headers=headers).json()
+    run_id = run["id"]
+    findings = client.get(f"/api/v1/runs/{run_id}/findings", headers=headers).json()
+    order_patches = [
+        f["patch"] for f in findings if f["file_path"] == "orders.py" and f["patch"] is not None
+    ]
+    assert len(order_patches) >= 3
+
+    applied_count = 0
+    for patch in order_patches:
+        res = client.post(f"/api/v1/patches/{patch['id']}/apply", headers=headers)
+        assert res.status_code == 200
+        if res.json()["patch"]["status"] == "applied":
+            applied_count += 1
+
+    assert applied_count >= 3
+    report = client.get(f"/api/v1/runs/{run_id}/report?format=json", headers=headers).json()
+    assert report["patch_summary"]["applied"] == applied_count
+    assert report["metrics_after"]["total_findings"] < report["metrics_before"]["total_findings"]
