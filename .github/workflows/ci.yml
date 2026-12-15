@@ -23,7 +23,31 @@ jobs:
           pip install -r backend/requirements.txt
 
       - name: Run Ruff linter
-        run: ruff check backend ml tests
+        run: ruff check backend ml tests scripts
 
-      - name: Run pytest
+      - name: Run backend pytest with coverage
         run: pytest -v --cov=backend/app tests/backend
+
+      - name: Run sample_legacy tests
+        run: PYTHONPATH=sample_legacy pytest -v sample_legacy/tests
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build Vite bundle
+        run: npm run build
