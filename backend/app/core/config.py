@@ -31,8 +31,9 @@ class Settings(BaseSettings):
     # Ограничения безопасности загрузки и песочницы
     storage_dir: Path = Path("storage/projects")
     max_upload_size_mb: int = 20
+    sandbox_image: str = "kr-sandbox:1.0"
     sandbox_timeout_seconds: int = 60
-    sandbox_memory_limit: str = "256m"
+    sandbox_memory_limit: str = "512m"
     sandbox_cpu_limit: str = "1.0"
 
     # Ограничение частоты попыток входа (защита от подбора паролей)

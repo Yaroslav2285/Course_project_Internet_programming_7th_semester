@@ -52,3 +52,25 @@ class FindingResponse(BaseModel):
     patch: PatchResponse | None = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class VerificationLogResponse(BaseModel):
+    """Запись журнала изолированной верификации патча в песочнице."""
+
+    id: str
+    patch_id: str
+    sandbox_status: str
+    exit_code: int
+    duration_ms: int
+    output_log: str
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class PatchApplyResponse(BaseModel):
+    """Результат применения и верификации патча (включая возможный откат)."""
+
+    patch: PatchResponse
+    verification: VerificationLogResponse
+    metrics_after: dict[str, Any] | None = None
