@@ -9,11 +9,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import get_current_user
-from backend.app.db.models import AnalysisRun, CodeFinding, Project, User
+from backend.app.db.models import AnalysisRun, CodeFinding, Project, RefactoringPatch, User
 from backend.app.db.session import get_db
-from backend.app.schemas.analysis import AnalysisRunResponse, FindingResponse
+from backend.app.schemas.analysis import AnalysisRunResponse, FindingResponse, PatchResponse
 from backend.app.services.analyzer import StaticAnalyzerService
 from backend.app.services.ml_service import get_ml_prioritizer
+from backend.app.services.refactoring import RefactoringEngine
 
 router = APIRouter(tags=["analysis"])
 
@@ -65,6 +66,7 @@ def analyze_project(
     analyzer = StaticAnalyzerService()
     report = analyzer.analyze_project(project_dir)
     prioritizer = get_ml_prioritizer()
+    refactor_engine = RefactoringEngine()
 
     run = AnalysisRun(
         project_id=project.id,
@@ -78,6 +80,7 @@ def analyze_project(
     db.add(run)
     db.flush()
 
+    source_cache: dict[str, str] = {}
     for candidate in report.findings:
         pred = prioritizer.predict_one(candidate.feature_vector)
         finding = CodeFinding(
@@ -92,6 +95,31 @@ def analyze_project(
             priority=pred.priority,
         )
         db.add(finding)
+        db.flush()
+
+        # Генерируем unified diff для поддерживаемых видов рефакторинга
+        if candidate.file_path not in source_cache:
+            full_path = project_dir / candidate.file_path
+            source_cache[candidate.file_path] = (
+                full_path.read_text(encoding="utf-8") if full_path.exists() else ""
+            )
+        src_text = source_cache[candidate.file_path]
+        if src_text:
+            proposal = refactor_engine.propose_patch(
+                source=src_text,
+                file_path=candidate.file_path,
+                smell_type=candidate.smell_type,
+                symbol_name=candidate.symbol_name,
+            )
+            if proposal is not None:
+                db.add(
+                    RefactoringPatch(
+                        finding_id=finding.id,
+                        refactoring_type=proposal.refactoring_type,
+                        unified_diff=proposal.unified_diff,
+                        status="pending",
+                    )
+                )
 
     db.commit()
     db.refresh(run)
@@ -143,3 +171,28 @@ def list_run_findings(
         query = query.order_by(CodeFinding.ml_score.desc())
 
     return query.all()
+
+
+@router.post("/patches/{patch_id}/reject", response_model=PatchResponse)
+def reject_patch(
+    patch_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RefactoringPatch:
+    """Отклоняет предложенный патч рефакторинга (с проверкой владельца проекта)."""
+    patch = db.query(RefactoringPatch).filter(RefactoringPatch.id == patch_id).first()
+    if patch is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Патч рефакторинга не найден.",
+        )
+    if patch.finding.run.project.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Доступ к патчу чужого проекта запрещён.",
+        )
+
+    patch.status = "rejected"
+    db.commit()
+    db.refresh(patch)
+    return patch

@@ -1,4 +1,4 @@
-"""Pydantic-схемы для запусков статического/ML-анализа и выявленных запахов кода."""
+"""Pydantic-схемы для запусков анализа, выявленных запахов кода и diff-патчей."""
 
 from __future__ import annotations
 
@@ -6,6 +6,19 @@ from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
+
+
+class PatchResponse(BaseModel):
+    """Предложение по автоматическому рефакторингу в формате unified diff."""
+
+    id: str
+    finding_id: str
+    refactoring_type: str
+    unified_diff: str
+    status: str
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class AnalysisRunResponse(BaseModel):
@@ -24,7 +37,7 @@ class AnalysisRunResponse(BaseModel):
 
 
 class FindingResponse(BaseModel):
-    """Выявленный запах кода с вектором признаков и ML-оценкой приоритета."""
+    """Выявленный запах кода с вектором признаков, ML-оценкой и опциональным патчем."""
 
     id: str
     run_id: str
@@ -36,5 +49,6 @@ class FindingResponse(BaseModel):
     feature_vector: dict[str, Any]
     ml_score: float
     priority: str
+    patch: PatchResponse | None = None
 
     model_config = ConfigDict(from_attributes=True)
