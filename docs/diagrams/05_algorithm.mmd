@@ -1,0 +1,26 @@
+flowchart TD
+    Start(["Начало: входной Python-проект"]) --> Validate["Валидация файлов (UTF-8, расширение .py, размер)"]
+    Validate --> Parse["Разбор файла в AST (ast.parse)"]
+    Parse --> SyntaxOk{"Синтаксис корректен?"}
+    SyntaxOk -->|"Нет"| LogErr["Зафиксировать предупреждение, пропустить файл"]
+    LogErr --> NextFile{"Есть ещё файлы?"}
+    SyntaxOk -->|"Да"| Metrics["Расчёт метрик (CC, MI, LOC, глубина, параметры, AST-хеши)"]
+    Metrics --> Rules["Обнаружение кандидатов-запахов по правилам (6 типов)"]
+    Rules --> ML["ML-классификация и расчёт приоритета (0..1)"]
+    ML --> NextFile
+    NextFile -->|"Да"| Parse
+    NextFile -->|"Нет"| Sort["Сортировка находок по приоритету ML"]
+    Sort --> GenDiff["Генерация unified diff через LibCST (4 типа преобразований)"]
+    GenDiff --> Confirm{"Пользователь подтвердил патч?"}
+    Confirm -->|"Отклонить"| MarkRej["Статус патча: rejected"]
+    MarkRej --> End(["Конец"])
+    Confirm -->|"Применить"| Backup["Резервная копия файла и применение патча"]
+    Backup --> SyntaxCheck{"Проверка ast.parse после патча?"}
+    SyntaxCheck -->|"Ошибка"| Rollback["Восстановить файл из резервной копии"]
+    SyntaxCheck -->|"Ок"| Sandbox["Запуск тестов в Docker-песочнице"]
+    Sandbox --> TestsOk{"Тесты пройдены (или отсутствуют)?"}
+    TestsOk -->|"Упали / таймаут"| Rollback
+    Rollback --> MarkUnsafe["Статус: rolled_back (небезопасно)"]
+    MarkUnsafe --> End
+    TestsOk -->|"Пройдены"| Recalc["Пересчёт метрик до/после, статус: applied"]
+    Recalc --> End
