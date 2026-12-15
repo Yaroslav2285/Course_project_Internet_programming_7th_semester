@@ -9,6 +9,7 @@ psycopg[binary]
 PyJWT
 argon2-cffi
 python-multipart
+redis
 radon
 libcst
 scikit-learn

@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     storage_dir: Path = Path("storage/projects")
     max_upload_size_mb: int = 20
     sandbox_image: str = "kr-sandbox:1.0"
+    sandbox_use_redis_worker: bool = False
     sandbox_timeout_seconds: int = 60
     sandbox_memory_limit: str = "512m"
     sandbox_cpu_limit: str = "1.0"

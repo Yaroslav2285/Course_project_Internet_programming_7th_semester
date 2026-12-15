@@ -3,20 +3,20 @@ flowchart TB
 
     subgraph EdgeNet["Сеть edge_net"]
         FE["frontend (nginx:1.27-alpine, non-root, :8080)"]
-        BE["backend (python:3.12-slim, FastAPI, UID 10001, :8000)"]
+        BE["backend (python:3.12-slim, FastAPI, UID 10001, без docker.sock)"]
         FE -->|"/api/* и /health"| BE
     end
 
     subgraph InternalNet["Внутренняя сеть internal_net (без выхода наружу)"]
         DB[("db (postgres:16-alpine, том postgres_data)")]
-        RD[("redis (redis:7-alpine)")]
+        RD[("redis (redis:7-alpine, очередь sandbox:jobs)")]
+        WK["worker (внутренний сервис, docker.sock только здесь)"]
         BE --> DB
-        BE --> RD
+        BE <--> RD
+        WK <--> RD
     end
 
-    subgraph Volumes["Именованные тома и песочница"]
-        VOL["Том projects_data (/app/storage/projects)"]
-        SB["Одноразовый контейнер kr-sandbox:1.0\n(--network none, --read-only, UID 10001)"]
-        BE --> VOL
-        SB -.->|"копия проекта :rw"| VOL
+    subgraph Sandbox["Изолированная верификация"]
+        SB["Одноразовый контейнер kr-sandbox:1.0\n(--network none, --read-only, UID 10001, временный том)"]
+        WK -->|"запуск и таймаут"| SB
     end

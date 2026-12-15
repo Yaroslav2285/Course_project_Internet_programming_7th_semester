@@ -1,5 +1,5 @@
 # Полный стек системы автоматического рефакторинга legacy-кода.
-# Порты db (PostgreSQL) и redis наружу НЕ публикуются (только внутренняя сеть internal_net).
+# Порты db (PostgreSQL), redis и worker наружу НЕ публикуются (только внутренняя сеть internal_net).
 
 services:
   db:
@@ -41,6 +41,7 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-legacy_refactor}
       REDIS_URL: redis://redis:6379/0
       STORAGE_DIR: /app/storage/projects
+      SANDBOX_USE_REDIS_WORKER: "true"
     volumes:
       - projects_data:/app/storage/projects
     depends_on:
@@ -51,6 +52,26 @@ services:
     networks:
       - internal_net
       - edge_net
+
+  # Внутренний воркер верификации: изолирован в internal_net, без внешних портов.
+  # Сокет docker.sock монтируется ТОЛЬКО сюда (никогда в публичный backend).
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-kr-sandbox:1.0}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - internal_net
 
   frontend:
     build:
