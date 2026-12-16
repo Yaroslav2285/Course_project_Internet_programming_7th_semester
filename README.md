@@ -15,7 +15,7 @@
 - `/sandbox` — минимальный Docker-образ изолированной песочницы (UID 10001, только Python + pytest)
 - `/scripts` — инициализация демо-пользователя (`init_db.py`) и дымовой тест (`smoke_test.py`)
 - `/tests` — модульные, интеграционные и e2e-тесты
-- `/docs` — паспорт проекта, разделы пояснительной записки, диаграммы Mermaid, материалы к защите
+- `/sample_legacy` — контрольный legacy-проект с автотестами для проверки системы
 
 ## Запуск через Docker (рекомендуется)
 
@@ -59,4 +59,4 @@ pip install --prefer-binary -r ml/requirements.txt
 python -m ml.prepare_dataset --use-stdlib
 python -m ml.train
 ```
-Модель сохранится в `ml/models/smell_prioritizer.joblib`, графики — в `ml/artifacts/`.
+Модель сохранится в `ml/models/smell_prioritizer.joblib` (метаданные — в `ml/models/model_metadata.json`).
