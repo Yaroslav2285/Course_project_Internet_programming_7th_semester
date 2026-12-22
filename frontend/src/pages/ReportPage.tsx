@@ -47,6 +47,15 @@ export const ReportPage: React.FC = () => {
     }
   };
 
+  const handleDownloadCode = async () => {
+    setError(null);
+    try {
+      await api.downloadProjectZip(projectId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Ошибка скачивания архива.");
+    }
+  };
+
   const chartData = report
     ? [
         {
@@ -85,10 +94,13 @@ export const ReportPage: React.FC = () => {
         }}
       >
         <h1 style={{ margin: 0 }}>Отчёт и динамика метрик до / после</h1>
-        <div style={{ display: "flex", gap: 10 }}>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <Link to={`/projects/${projectId}/runs/${runId}`} className="btn btn-secondary">
             Назад к находкам
           </Link>
+          <button type="button" className="btn btn-secondary" onClick={handleDownloadCode}>
+            Скачать код (ZIP)
+          </button>
           <button type="button" className="btn" onClick={() => handleExport("json")}>
             Экспорт JSON
           </button>

@@ -155,5 +155,28 @@ def test_idor_protection_blocks_other_user(client: TestClient) -> None:
     project_id = created.json()["id"]
 
     assert client.get(f"/api/v1/projects/{project_id}", headers=headers_b).status_code == 403
+    assert client.get(f"/api/v1/projects/{project_id}/download", headers=headers_b).status_code == 403
     assert client.delete(f"/api/v1/projects/{project_id}", headers=headers_b).status_code == 403
     assert client.delete(f"/api/v1/projects/{project_id}", headers=headers_a).status_code == 204
+
+
+def test_download_project_zip_returns_current_files(client: TestClient) -> None:
+    """Владелец может скачать ZIP-архив с актуальным исходным кодом проекта."""
+    headers = _register_and_get_headers(client, "downloader@tulsu.ru")
+    archive = _make_zip_bytes({"pkg/app.py": b"def hello():\n    return 'ok'\n"})
+
+    created = client.post(
+        "/api/v1/projects/upload",
+        headers=headers,
+        data={"name": "Downloadable"},
+        files={"file": ("app.zip", archive, "application/zip")},
+    )
+    assert created.status_code == 201
+    project_id = created.json()["id"]
+
+    resp = client.get(f"/api/v1/projects/{project_id}/download", headers=headers)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+        assert "pkg/app.py" in zf.namelist()
+        assert zf.read("pkg/app.py") == b"def hello():\n    return 'ok'\n"

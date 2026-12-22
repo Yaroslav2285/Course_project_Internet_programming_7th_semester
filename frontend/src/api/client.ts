@@ -171,4 +171,21 @@ export const api = {
     anchor.click();
     URL.revokeObjectURL(url);
   },
+
+  async downloadProjectZip(projectId: string): Promise<void> {
+    const token = getStoredToken();
+    const response = await fetch(`${API_BASE}/projects/${projectId}/download`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) {
+      throw new Error(`Не удалось скачать архив проекта (${response.status})`);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `project_${projectId.slice(0, 8)}_refactored.zip`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  },
 };

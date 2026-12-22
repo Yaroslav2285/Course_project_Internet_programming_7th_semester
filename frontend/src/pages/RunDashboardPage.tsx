@@ -134,6 +134,15 @@ export const RunDashboardPage: React.FC = () => {
     }
   };
 
+  const handleDownloadCode = async () => {
+    setError(null);
+    try {
+      await api.downloadProjectZip(projectId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Ошибка скачивания архива.");
+    }
+  };
+
   const metrics = run?.metrics_after || run?.metrics_before;
 
   return (
@@ -154,7 +163,7 @@ export const RunDashboardPage: React.FC = () => {
             Модель ML: {run?.model_version || "—"}
           </span>
         </div>
-        <div style={{ display: "flex", gap: 10 }}>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <Link to="/projects" className="btn btn-secondary">
             К проектам
           </Link>
@@ -165,6 +174,9 @@ export const RunDashboardPage: React.FC = () => {
             onClick={handleReanalyze}
           >
             {reanalyzing ? "Анализ..." : "Повторить анализ"}
+          </button>
+          <button type="button" className="btn btn-success" onClick={handleDownloadCode}>
+            Скачать код (ZIP)
           </button>
           <Link to={`/projects/${projectId}/runs/${runId}/report`} className="btn">
             Отчёт и графики до/после

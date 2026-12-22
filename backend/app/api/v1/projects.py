@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import shutil
+import zipfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import get_current_user
@@ -100,6 +102,40 @@ def get_project(
 ) -> Project:
     """Возвращает метаданные одного проекта (только для владельца)."""
     return _get_owned_project(db, project_id, current_user)
+
+
+@router.get("/{project_id}/download")
+def download_project_zip(
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Упаковывает актуальный (обновлённый) код проекта в ZIP-архив для скачивания."""
+    project = _get_owned_project(db, project_id, current_user)
+    project_dir = Path(project.storage_path).resolve()
+    if not project_dir.exists() or not project_dir.is_dir():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Файлы проекта на сервере не найдены.",
+        )
+
+    excluded = {"__pycache__", ".pytest_cache", ".git", ".venv", "venv"}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(project_dir.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel_parts = file_path.relative_to(project_dir).parts
+            if any(part in excluded for part in rel_parts):
+                continue
+            zf.write(file_path, arcname="/".join(rel_parts))
+
+    filename = f"project_{project.id[:8]}_refactored.zip"
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
